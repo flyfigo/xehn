@@ -12,6 +12,8 @@ import (
 var diagSystemOnce atomic.Bool
 
 // DiagSystemTunnelSpeed 量一次「用户真正在用的那条路」——系统 tun——的下载吞吐。
+// 0.2.116 起同时量上传：引擎以前只量下载，用户报「上传 0.00」时没有任何数据
+// 能回答「隧道本身能不能上行」（见 measureSystemTunnelUploadBps）。
 //
 // 为什么必须量它（2026-12-03 真机，0.2.107）：
 //
@@ -52,6 +54,39 @@ func DiagSystemTunnelSpeed(ctx context.Context, report func(string)) {
 		return
 	}
 	report(fmt.Sprintf("诊断：系统隧道 1 流 ≈ %d KB/s，4 流 ≈ %d KB/s", one/1024, four/1024))
+
+	// 上传：同一条路、同一台测速服务器（speed.cloudflare.com /__up）。
+	// 下载 253 Mbps、上传 0.00 时，这一行就是分水岭 —— 上传也测不出来，
+	// 上行路径真有问题；上传正常，0.00 就是 Speedtest 那台服务器/路由的事。
+	upOne := measureSystemTunnelUploadBps(ctx, 1)
+	upFour := measureSystemTunnelUploadBps(ctx, speedProbeStreams)
+	if upOne <= 0 && upFour <= 0 {
+		report("诊断：系统隧道上传测不出来（上传没数据；下载正常时先换一台测速服务器复测，见 Bug 5 分析）")
+		return
+	}
+	report(fmt.Sprintf("诊断：系统隧道上传 1 流 ≈ %d KB/s，4 流 ≈ %d KB/s", upOne/1024, upFour/1024))
+}
+
+// measureSystemTunnelUploadBps 量一次「宿主栈经系统 tun」的上传吞吐，单位 B/s。
+//
+// 与 measureSystemTunnelBps 对偶：同一条路（故意不 protect 的 net.Dialer，
+// 经系统 tun）、同一台测速服务器（speed.cloudflare.com），只是方向反过来
+// （POST /__up）。测不到返回 0。
+func measureSystemTunnelUploadBps(ctx context.Context, streams int) int64 {
+	ip := lookupProbeSpeedIP()
+	open := func(d context.Context) (net.Conn, error) {
+		addr := net.JoinHostPort(probeSpeedHost, "443")
+		if ip != "" {
+			addr = net.JoinHostPort(ip, "443")
+		}
+		dl := &net.Dialer{Timeout: 3 * time.Second}
+		return dl.DialContext(d, "tcp", addr)
+	}
+	dctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	bps, _ := speedProbeUploadVia(dctx, open, probeSpeedHost, streams,
+		600*time.Millisecond, 1200*time.Millisecond)
+	return bps
 }
 
 // measureSystemTunnelBps 量一次「宿主栈经系统 tun」的下载吞吐，单位 B/s。

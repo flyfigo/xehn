@@ -70,6 +70,18 @@ type Options struct {
 	Skip string
 	// SkipList 是多轮重试时累计跳过的端点集合（ip 或 ip:port）。
 	SkipList []string
+	// AvoidCountries 是连接时要回避的出口国家（ISO-3166-1 alpha-2，大写，
+	// 如 "CN"）：端点验证通过后，若 trace /meta 读出的出口国家在表里，
+	// 就换下一个端点重试（见 dialWGTunnel）。空 = 不回避。
+	//
+	// 注意期望值（见 docs/egress-country-options.md）：WARP 出口 IP 来自
+	// Cloudflare 的共享 NAT 池（104.28.x），不随接入 colo 变化，
+	// 所以换端点只是「再抽一个 NAT IP」—— 池里多数 IP 仍被定位到 CN，
+	// 重试未必命中非 CN；达到上限后接受当前连接并明确提示，不静默、不失败。
+	AvoidCountries []string
+	// AvoidMaxSkips 是因国家回避最多换几个端点（0 = 默认 3）。
+	// 同一出口 IP 出现两次时立即停止（NAT IP 粘滞，再试也是它）。
+	AvoidMaxSkips int
 	// 端点地址族偏好：false = v4 优先（默认），true = v6 优先。MASQUE 的
 	// 候选列表与 WG 的端点池都按它排序；与 Config.IPv6 语义一致。
 	IPv6 bool
@@ -176,6 +188,9 @@ type Session struct {
 	ExitIP           string
 	Country          string
 	Colo             string
+	// AvoidSkips 是本次连接里因「出口国家在回避表里」而跳过的端点数
+	//（0 = 没回避或一次就命中）。界面用它说明「已试 N 个端点仍为 CN」。
+	AvoidSkips int
 	// 隧道内一次 HTTPS 往返的耗时。
 	RTT time.Duration
 	// outer 是 WARP-in-WARP 的外层隧道（普通会话为 nil）。它只承载内层
@@ -259,6 +274,29 @@ func stackDialedAlive(tn tunnel) bool {
 	return st != nil && st.lastDialed.Load()
 }
 
+// avoidDefaultMaxSkips 是出口国家回避的默认重试上限。
+//
+// 上限要小 —— WARP 出口 IP 来自共享 NAT 池且常常粘滞，
+// 扫满 28 个候选也未必换到非 CN；每多试一个端点约 3–5 秒，
+// 3 次之后继续试的期望收益很低，不如接受并明确提示。
+const avoidDefaultMaxSkips = 3
+
+func avoidMaxSkips(o Options) int {
+	if o.AvoidMaxSkips > 0 {
+		return o.AvoidMaxSkips
+	}
+	return avoidDefaultMaxSkips
+}
+
+// blockedEndpoint 是「验证通过、但出口国家在回避表里」的端点：先记下来，
+// 整轮扫完都没有非回避出口时回退到它（而不是让整次连接失败）。
+// 它是真能用的隧道，只是国家在回避表里 —— 没它用户就完全没网。
+type blockedEndpoint struct {
+	endpoint string
+	body     string
+	start    time.Time
+}
+
 // dialWGTunnel 建立并验证一条 WG/AWG 隧道。它会依次尝试候选端点，第一个
 // 「握手成功且能真正过数据」的端点胜出；只握手不传数据的端点会被跳过，
 // 而不是报成功。WARP-in-WARP 的内层也走这里（此时全局 outer 非 nil，
@@ -278,8 +316,14 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 	// **必须在 newTunnel(run) 建立 fd 隧道之前完成**：如果先建 fd 隧道，同一个
 	// WARP 账号私钥同时存在两条活跃 WireGuard 设备，会互相竞争对端会话并把刚建好
 	// 的状态踢乱。
+	//
+	// **嵌套内层（outer != nil，即 WARP-in-WARP 的内层）不跑这段**（0.2.116）：
+	// 探针隧道会经外层隧道、用主账号再握手一次 —— 量的是「外层载体 + 探针」那条
+	// 链路，不是内层端点本身，排出来的顺序对内层选点没有意义；还白吃掉最多 15s
+	// 预算（真机 0.2.115：外层拨号 + 预扫描 + 16 次握手超时刚好耗尽 60s 预算，
+	// 只试了 28 个候选里的 16 个）。内层直接按候选顺序试，预算全留给握手。
 	var pick endpointPick
-	if o.MinSpeedBps > 0 && tunFD > 0 && o.Endpoint == "" && len(o.Ports) > 0 && len(cands) > 0 {
+	if outer == nil && o.MinSpeedBps > 0 && tunFD > 0 && o.Endpoint == "" && len(o.Ports) > 0 && len(cands) > 0 {
 		budget := 15 * time.Second
 		if left := time.Until(deadline); left < budget {
 			budget = left
@@ -354,6 +398,15 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 		addProven(p)
 	}
 
+	// 出口国家回避的状态（0.2.116）：只在 o.AvoidCountries 非空时生效。
+	//
+	// 记第一个被回避的端点作回退（blockedFallback）；lastSkippedIP 用于
+	// 「同一 NAT IP 不重复试」—— 本机/账号的出口 IP 是粘滞的，
+	// 第二次抽到同一个 IP 说明再换端点也还是它，直接接受、别烧预算。
+	avoidSkips := 0
+	lastSkippedIP := ""
+	var blockedFallback *blockedEndpoint
+
 	// accept 把一条已通过验证的隧道封装成 Session（出口信息、本地 SOCKS 都在这里）。
 	accept := func(endpoint, body, why string, start time.Time) (*Session, error) {
 		s := &Session{
@@ -361,6 +414,7 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 			UnderlayProto: o.Proto,
 			Endpoint:      endpoint,
 			RTT:           time.Since(start),
+			AvoidSkips:    avoidSkips,
 		}
 		s.applyMeta(body)
 		if s.ExitIP == "" && s.Country == "" {
@@ -453,6 +507,30 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 				o.report(fmt.Sprintf("%s 数据面不通（%s），换下一个", endpoint, why))
 				continue
 			}
+			// 出口国家回避（0.2.116）：验证体里已经有出口 IP 与国家
+			//（trace 的 loc= / /meta 的 country），这里不发新请求。
+			// 国家没拿到（body 为空的 proven 放行路径）时不回避 ——
+			// 没有证据不能否决一个已经通过出口验证的端点。
+			if exitIP, exitCountry := parseExitIPCountry(body); CountryAvoided(exitCountry, o.AvoidCountries) {
+				if exitIP != "" && exitIP == lastSkippedIP {
+					// 同一个 NAT IP：再换端点也还是它，直接按兜底接受。
+					o.report(fmt.Sprintf("出口 %s (%s) 在回避表里，但与上一个相同（同一 NAT IP），不再换端点", exitIP, exitCountry))
+				} else if avoidSkips < avoidMaxSkips(o) {
+					avoidSkips++
+					if exitIP != "" {
+						lastSkippedIP = exitIP
+					}
+					if blockedFallback == nil {
+						blockedFallback = &blockedEndpoint{endpoint: endpoint, body: body, start: start}
+					}
+					o.report(fmt.Sprintf("出口 %s (%s) 在回避表里，换下一个端点（第 %d/%d 次）…",
+						exitIP, exitCountry, avoidSkips, avoidMaxSkips(o)))
+					continue
+				} else {
+					o.report(fmt.Sprintf("出口 %s (%s) 在回避表里，但已试 %d 次，接受本次连接（首页会提示）",
+						exitIP, exitCountry, avoidSkips))
+				}
+			}
 			// 速度门槛：端点池里既有 17 MB/s 的好端点，也有 0.7 MB/s 的坏端点
 			// （同一条网络，见 measureUnderlayBps 的注释）。只取「第一个能过验证
 			// 的」等于抽奖 —— 赛风/OpenVPN 的上游速度全看运气。
@@ -528,6 +606,31 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 			}
 			ok = true
 			return s, nil
+		}
+	}
+
+	// 整轮都没拿到非回避出口：回退到第一个验证通过的回避端点（而不是失败）。
+	// 它是真能用的隧道，只是国家在回避表里 —— 没它用户就完全没网。
+	// 重新握手 + 验证一次（tn 在扫描里已被指到别的端点上，不能直接用旧体）。
+	if blockedFallback != nil && ctx.Err() == nil {
+		fbIP, _ := parseExitIPCountry(blockedFallback.body)
+		o.report(fmt.Sprintf("本轮没有非 %s 出口，回退到第一个可用端点 %s（出口 %s）",
+			strings.Join(o.AvoidCountries, ","), blockedFallback.endpoint, fbIP))
+		if tn.handshake(ctx, blockedFallback.endpoint, o.HandshakeTimeout) {
+			start := time.Now()
+			body, why, passed := egressProbeReasonStrict(ctx, tn, o.VerifyTimeout, o.RequireEgress)
+			if passed {
+				if o.OnVerified != nil {
+					o.OnVerified(blockedFallback.endpoint, 0)
+				}
+				s, aerr := accept(blockedFallback.endpoint, body, why, start)
+				if aerr != nil {
+					return nil, aerr
+				}
+				ok = true
+				return s, nil
+			}
+			o.report(fmt.Sprintf("%s 回退复测没通过（%s）", blockedFallback.endpoint, why))
 		}
 	}
 

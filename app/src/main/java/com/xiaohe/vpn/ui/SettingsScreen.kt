@@ -32,7 +32,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.AltRoute
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Policy
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Rule
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
@@ -93,6 +99,13 @@ fun SettingsScreen(
     onPickApps: () -> Unit,
     onOpenLanShare: () -> Unit,
     onOpenMode: () -> Unit,
+    onOpenRules: () -> Unit = {},
+    onOpenRouteGroups: () -> Unit = {},
+    onOpenAppSplit: () -> Unit = {},
+    onOpenPage: (Page) -> Unit = {},
+    // 首页“分流策略”行点进来时用：直接展开“分流与路由规则”，一次有效。
+    initialRoutingExpanded: Boolean = false,
+    onRoutingExpandedConsumed: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -188,7 +201,12 @@ fun SettingsScreen(
     var rulesSheetOpen by remember { mutableStateOf(false) }
     var clearLogsConfirm by remember { mutableStateOf(false) }
     var advancedExpanded by remember { mutableStateOf(false) }
-    var routingExpanded by remember { mutableStateOf(false) }
+    var routingExpanded by remember { mutableStateOf(initialRoutingExpanded) }
+    // 一次性展开：消费掉调用方传进来的标记，下次再进设置页默认收起。
+    // remember 无 key：标记翻回 false 后，已展开的状态不受影响。
+    LaunchedEffect(initialRoutingExpanded) {
+        if (initialRoutingExpanded) onRoutingExpandedConsumed()
+    }
 
     // 大陆路由表状态
     var cnInfo by remember { mutableStateOf<String?>(null) }
@@ -318,6 +336,25 @@ fun SettingsScreen(
                         }
                     }
                 }
+                RowDivider()
+                SwitchSettingRow(
+                    title = tr(lang, "避开中国出口", "Avoid China exit"),
+                    subtitle = if (settings.isSubscription) {
+                        tr(lang, "仅 WARP 直连时生效（当前为订阅模式）", "WARP direct only (subscription mode now)")
+                    } else {
+                        tr(lang, "出口为 CN 时自动换端点重试", "Retry another endpoint when the exit is CN")
+                    },
+                    checked = settings.avoidCN,
+                    enabled = !settings.isSubscription,
+                    helpTitle = tr(lang, "避开中国出口", "Avoid China exit"),
+                    helpText = tr(
+                        lang,
+                        "连上后拿隧道内 Cloudflare trace 的 loc 判定出口国家：为 CN 时自动换端点重试，最多 3 次（同一出口 IP 出现两次即停）；仍为 CN 时接受连接并在首页明确提示，不会静默接受，也不会因此断开。\n\n注意：WARP 出口 IP 来自 Cloudflare 的共享池（104.28.x），归属地不随接入边缘（colo，如 FRA/LAX）变化，换端点只是再抽一个 NAT IP，池里多数 IP 仍被定位到 CN，所以重试未必命中非 CN。需要稳定国外出口时请用 OpenVPN / Psiphon 出口。",
+                        "After connecting, the exit country is read from the in-tunnel Cloudflare trace (loc). If it is CN, another endpoint is tried (up to 3 times; stops early if the same exit IP repeats). If it is still CN, the connection is kept and the home screen says so explicitly — never silently accepted, never dropped for this reason.\n\nNote: WARP exit IPs come from Cloudflare's shared pool (104.28.x) and do not change with the edge (colo, e.g. FRA/LAX), so retrying only draws another NAT IP and most pool IPs still geolocate to CN. For a stable non-CN exit, use an OpenVPN/Psiphon exit.",
+                    ),
+                    helpCloseLabel = tr(lang, "知道了", "Got it"),
+                    onChange = { onChange(settings.copy(avoidCN = it)) },
+                )
             }
 
             // ---------------- 分流与共享 ----------------
@@ -420,6 +457,35 @@ fun SettingsScreen(
                 onToggle = { routingExpanded = !routingExpanded },
                 icon = Icons.AutoMirrored.Outlined.AltRoute,
             ) {
+                UserRuleModeSelector(settings = settings, onChange = onChange)
+                RowDivider()
+                NavSettingRow(
+                    title = tr(lang, "我的规则", "My rules"),
+                    subtitle = tr(lang, "全局规则中心：总览、新建、测试", "Overview, create, test"),
+                    value = tr(lang, "${parseUserRules(settings.userRulesJson).size} 条", "${parseUserRules(settings.userRulesJson).size} rules"),
+                    valueColor = MaterialTheme.colorScheme.primary,
+                    icon = Icons.Filled.Rule,
+                    onClick = onOpenRules,
+                )
+                RowDivider()
+                NavSettingRow(
+                    title = tr(lang, "路由组", "Route groups"),
+                    subtitle = tr(lang, "自上而下首个命中", "First match wins"),
+                    value = tr(lang, "${parseRouteGroups(settings.routeGroupsJson).size} 组", "${parseRouteGroups(settings.routeGroupsJson).size} groups"),
+                    valueColor = MaterialTheme.colorScheme.primary,
+                    icon = Icons.AutoMirrored.Outlined.AltRoute,
+                    onClick = onOpenRouteGroups,
+                )
+                RowDivider()
+                NavSettingRow(
+                    title = tr(lang, "应用分流", "App split"),
+                    subtitle = tr(lang, "每应用独立指定走代理 / 直连", "Per-app proxy or direct"),
+                    value = tr(lang, "${parseAppRules(settings.appRulesJson).size} 个", "${parseAppRules(settings.appRulesJson).size} apps"),
+                    valueColor = MaterialTheme.colorScheme.primary,
+                    icon = Icons.Filled.Apps,
+                    onClick = onOpenAppSplit,
+                )
+                RowDivider()
                 SegmentedSettingRow(
                     title = tr(lang, "规则策略", "Policy"),
                     subtitle = rulePolicySubtitle(settings.rulePolicy, settings.mode, settings.isSubscription, lang),
@@ -509,6 +575,34 @@ fun SettingsScreen(
                 )
             }
 
+            // ---------------- 关于与更多（原抽屉入口） ----------------
+            GroupHeader(tr(lang, "关于与更多", "About & more"))
+            GroupedCard {
+                NavSettingRow(
+                    title = tr(lang, "关于", "About"),
+                    icon = Icons.Filled.Info,
+                    onClick = { onOpenPage(Page.About) },
+                )
+                RowDivider()
+                NavSettingRow(
+                    title = tr(lang, "隐私政策", "Privacy"),
+                    icon = Icons.Filled.Policy,
+                    onClick = { onOpenPage(Page.Privacy) },
+                )
+                RowDivider()
+                NavSettingRow(
+                    title = tr(lang, "授权说明", "Licenses"),
+                    icon = Icons.Filled.Description,
+                    onClick = { onOpenPage(Page.License) },
+                )
+                RowDivider()
+                NavSettingRow(
+                    title = tr(lang, "更新", "Updates"),
+                    icon = Icons.Filled.Refresh,
+                    onClick = { onOpenPage(Page.Update) },
+                )
+            }
+
             Spacer(Modifier.height(28.dp))
         }
     }
@@ -549,41 +643,11 @@ fun SettingsScreen(
     }
 
     if (rulesSheetOpen) {
-        MinimalBottomSheet(
-            title = tr(lang, "自定义规则", "Custom rules"),
+        RuleEditorSheet(
+            settings = settings,
+            onChange = onChange,
             onDismiss = { rulesSheetOpen = false },
-            actions = {
-                HelpTipButton(
-                    title = tr(lang, "规则语法", "Rule syntax"),
-                    message = tr(
-                        lang,
-                        "一行一条：direct,域名 或 proxy,IP/CIDR；# 开头为注释。订阅模式与仅代理模式支持域名及 IP 规则，纯 VPN 模式按 IP/CIDR 网段执行。",
-                        "One rule per line: direct,domain or proxy,IP/CIDR; # for comments. Subscription and Proxy enforce domains and IPs; VPN mode enforces IP/CIDR routes.",
-                    ),
-                    closeLabel = tr(lang, "知道了", "Got it"),
-                )
-            },
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                OutlinedTextField(
-                    value = settings.ruleText,
-                    onValueChange = {
-                        onChange(settings.copy(ruleText = it))
-                        EngineBridge.syncRules(ctx, settings.rulePolicy, it)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 160.dp, max = 300.dp),
-                    placeholder = { Text("direct,example.com\nproxy,1.2.3.0/24") },
-                    shape = RoundedCornerShape(AppRadius.Control),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    ),
-                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                )
-            }
-        }
+        )
     }
 
     if (clearLogsConfirm) {

@@ -17,11 +17,32 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.rememberDrawerState
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Timeline
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -31,18 +52,29 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import com.xiaohe.vpn.ui.AboutScreen
+import com.xiaohe.vpn.ui.ActivityScreen
 import com.xiaohe.vpn.ui.AppPickerScreen
+import com.xiaohe.vpn.ui.AppSplitScreen
+import com.xiaohe.vpn.ui.BowelTabBar
 import com.xiaohe.vpn.ui.HomeScreen
 import com.xiaohe.vpn.ui.LanShareScreen
 import com.xiaohe.vpn.ui.LicenseScreen
-import com.xiaohe.vpn.ui.MenuDrawer
 import com.xiaohe.vpn.ui.ModeScreen
 import com.xiaohe.vpn.ui.Page
 import com.xiaohe.vpn.ui.PrivacyScreen
+import com.xiaohe.vpn.ui.RouteGroupsScreen
+import com.xiaohe.vpn.ui.RuleCenterScreen
 import com.xiaohe.vpn.ui.SettingsScreen
+import com.xiaohe.vpn.ui.StatusLight
+import com.xiaohe.vpn.ui.TabItem
 import com.xiaohe.vpn.ui.UpdateScreen
 import com.xiaohe.vpn.ui.XiaoheTheme
+import com.xiaohe.vpn.ui.bouncyClickable
 import com.xiaohe.vpn.ui.formatPackageList
 import com.xiaohe.vpn.ui.parsePackageList
 import kotlinx.coroutines.delay
@@ -121,31 +153,28 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
+            var tab by remember { mutableStateOf(0) }
             var current by remember { mutableStateOf<Page?>(null) }
             // 分应用选择不是一个「页面」，是从设置页进去、保存后回设置页的一次性流程。
             var pickingApps by remember { mutableStateOf(false) }
+            // 主控董事会当前展开的 cell（提升到这里，供返回键收起用）。
+            var homeExpanded by remember { mutableStateOf<String?>(null) }
+            // 首页“分流策略”行点进来时用：打开设置页并直接展开“分流与路由规则”，一次有效。
+            var settingsRoutingOnce by remember { mutableStateOf(false) }
             var settings by remember { mutableStateOf(SettingsStore.load(this)) }
             val state by EngineBridge.state.collectAsStateWithLifecycle()
-            val drawer = rememberDrawerState(DrawerValue.Closed)
-            val scope = rememberCoroutineScope()
 
             settingsSnapshot = settings
 
-            // 返回键 / 侧滑返回：**逐层退回**，只有真的在首页时才让系统退出 App。
-            //
-            // 之前一次都没拦：页面只是同一个 Compose 树里的分支（`current != null`），
-            // 系统看不到「还有上一页」，于是任何一页划一下返回就直接退到桌面 ——
-            // 这是纯粹的漏实现，不是系统行为。
-            //
-            // 顺序按「进来得越晚越先退」：分应用选择 → 抽屉 → 子页面 → 首页。
+            // 返回键优先级：分应用选择 → 收起展开 cell → 回子页 → 回主控 tab → 退出。
             // 弹窗（节点/地区选择）是独立的 Dialog 窗口，它自己会消费返回，走不到这里。
-            BackHandler(enabled = pickingApps || drawer.isOpen || current != null) {
+            BackHandler(enabled = pickingApps || homeExpanded != null || current != null || tab != 0) {
                 when {
                     pickingApps -> pickingApps = false
-                    // 抽屉开着时先收抽屉：用的是 3/4 浮层，退回到「刚才那页」才对。
-                    drawer.isOpen -> scope.launch { drawer.close() }
+                    homeExpanded != null -> homeExpanded = null
                     current == Page.LanShare -> current = Page.Settings
-                    else -> current = null
+                    current != null -> current = null
+                    tab != 0 -> tab = 0
                 }
             }
 
@@ -161,49 +190,78 @@ class MainActivity : ComponentActivity() {
             }
 
             XiaoheTheme(themeMode = settings.theme) {
-                ModalNavigationDrawer(
-                    drawerState = drawer,
-                    drawerContent = {
-                        // 抽屉只占屏幕 3/4：M3 默认宽 360dp，在多数手机上就是整屏，
-                        // 展开后看不到底下的界面，也没有「这是浮层」的感觉。
-                        ModalDrawerSheet(modifier = Modifier.fillMaxWidth(0.75f)) {
-                            MenuDrawer(current = current, lang = settings.lang) { page ->
-                                current = page
-                                scope.launch { drawer.close() }
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val wide = maxWidth >= 600.dp
+                    // 页面树只写一次，两套导航共用。
+                    val pages: @Composable () -> Unit = {
+                        AppPages(
+                            tab = tab,
+                            current = current,
+                            settings = settings,
+                            state = state,
+                            pickingApps = pickingApps,
+                            homeExpanded = homeExpanded,
+                            onHomeExpandedChange = { homeExpanded = it },
+                            onNavigate = { current = it },
+                            onOpenPolicySettings = { settingsRoutingOnce = true; current = Page.Settings },
+                            settingsRoutingOnce = settingsRoutingOnce,
+                            onRoutingExpandedConsumed = { settingsRoutingOnce = false },
+                            onTabSelect = { tab = it; current = null },
+                            onSettingsChange = { updated ->
+                                settings = updated
+                                SettingsStore.save(this@MainActivity, updated)
+                            },
+                            onToggle = { toggle(settings) },
+                            onToggleTheme = {
+                                val next = if (settings.theme == "dark") "light" else "dark"
+                                settings = settings.copy(theme = next)
+                                SettingsStore.save(this@MainActivity, settings)
+                            },
+                            onPickApps = { pickingApps = true },
+                            onClosePicker = { pickingApps = false },
+                            onAppsSaved = { pkgs ->
+                                val encoded = formatPackageList(pkgs)
+                                settings = settings.copy(splitApps = encoded)
+                                SettingsStore.save(this@MainActivity, settings)
+                                EngineBridge.note(
+                                    if (pkgs.isEmpty()) "[ui] 已清空分应用列表"
+                                    else "[ui] 已选 ${pkgs.size} 个：${pkgs.sorted().joinToString(", ")}"
+                                )
+                                pickingApps = false
+                            },
+                        )
+                    }
+                    if (wide) {
+                        // ≥600dp：底部 tab 换成左侧 80dp 导航栏，顶部加状态灯。
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            WideRail(
+                                tab = tab,
+                                onSelect = { tab = it; current = null },
+                            )
+                            // 右列必须自己画主题背景：enableEdgeToEdge 下状态栏是透明的，
+                            // 顶部这条带（状态栏带 + WideTopStatus 行）不画背景就会漏出
+                            // themes.xml 里写死的白色 windowBackground，深色主题下
+                            // 内容区已变深、顶部仍留白。窄屏没这问题——每页根布局自己
+                            // 画了 background + statusBarsPadding。
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .background(MaterialTheme.colorScheme.background),
+                            ) {
+                                WideTopStatus(state = state, lang = settings.lang)
+                                Box(modifier = Modifier.weight(1f)) { pages() }
                             }
                         }
-                    },
-                ) {
-                    AppPages(
-                        current = current,
-                        settings = settings,
-                        state = state,
-                        pickingApps = pickingApps,
-                        onNavigate = { current = it },
-                        onOpenMenu = { scope.launch { drawer.open() } },
-                        onSettingsChange = { updated ->
-                            settings = updated
-                            SettingsStore.save(this, updated)
-                        },
-                        onToggle = { toggle(settings) },
-                        onToggleTheme = {
-                            val next = if (settings.theme == "dark") "light" else "dark"
-                            settings = settings.copy(theme = next)
-                            SettingsStore.save(this, settings)
-                        },
-                        onPickApps = { pickingApps = true },
-                        onClosePicker = { pickingApps = false },
-                        onAppsSaved = { pkgs ->
-                            val encoded = formatPackageList(pkgs)
-                            settings = settings.copy(splitApps = encoded)
-                            SettingsStore.save(this, settings)
-                            EngineBridge.note(
-                                if (pkgs.isEmpty()) "[ui] 已清空分应用列表"
-                                else "[ui] 分应用已选 ${pkgs.size} 个：${pkgs.sorted().joinToString(", ")}"
+                    } else {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Box(modifier = Modifier.weight(1f)) { pages() }
+                            BowelTabBar(
+                                tabs = MainTabs,
+                                selected = tab,
+                                onSelect = { tab = it; current = null },
                             )
-                            pickingApps = false
-                        },
-                    )
+                        }
+                    }
                 }
             }
         }
@@ -211,12 +269,18 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun AppPages(
+        tab: Int,
         current: Page?,
         settings: AppSettings,
         state: VpnState,
         pickingApps: Boolean,
+        homeExpanded: String?,
+        onHomeExpandedChange: (String?) -> Unit,
         onNavigate: (Page?) -> Unit,
-        onOpenMenu: () -> Unit,
+        onOpenPolicySettings: () -> Unit,
+        settingsRoutingOnce: Boolean,
+        onRoutingExpandedConsumed: () -> Unit,
+        onTabSelect: (Int) -> Unit,
         onSettingsChange: (AppSettings) -> Unit,
         onToggle: () -> Unit,
         onToggleTheme: () -> Unit,
@@ -227,12 +291,12 @@ class MainActivity : ComponentActivity() {
         val back = { onNavigate(null) }
         val routeKey = when {
             pickingApps -> "picker"
-            current == null -> "home"
-            else -> current.name
+            current != null -> current.name
+            else -> "tab$tab"
         }
-        fun routeDepth(key: String): Int = when (key) {
-            "home" -> 0
-            "LanShare", "picker" -> 2
+        fun routeDepth(key: String): Int = when {
+            key == "picker" || key == "LanShare" -> 2
+            key.startsWith("tab") -> 0
             else -> 1
         }
 
@@ -258,7 +322,7 @@ class MainActivity : ComponentActivity() {
                     onBack = onClosePicker,
                 )
 
-                "home" -> HomeScreen(
+                "tab0" -> HomeScreen(
                     state = state,
                     settings = settings,
                     onToggle = onToggle,
@@ -280,8 +344,40 @@ class MainActivity : ComponentActivity() {
                             startVpnService(WarpVpnService.ACTION_SWITCH_PROTO, next)
                         }
                     },
-                    onOpenMenu = onOpenMenu,
                     onToggleTheme = onToggleTheme,
+                    expandedCell = homeExpanded,
+                    onExpandedChange = onHomeExpandedChange,
+                    onOpenRouteGroups = { onNavigate(Page.RouteGroups) },
+                    onOpenPolicySettings = onOpenPolicySettings,
+                    onOpenRules = { onNavigate(Page.Rules) },
+                )
+
+                "tab1" -> ActivityScreen(
+                    state = state,
+                    settings = settings,
+                    onChange = onSettingsChange,
+                    onOpenRules = { onNavigate(Page.Rules) },
+                )
+
+                "tab2" -> ModeScreen(
+                    settings = settings,
+                    onChange = onSettingsChange,
+                    onBack = { onTabSelect(0) },
+                )
+
+                "tab3" -> SettingsScreen(
+                    state = state,
+                    settings = settings,
+                    onChange = onSettingsChange,
+                    onClearLogs = { EngineBridge.clearLogs() },
+                    onPickApps = onPickApps,
+                    onOpenLanShare = { onNavigate(Page.LanShare) },
+                    onOpenMode = { onTabSelect(2) },
+                    onOpenRules = { onNavigate(Page.Rules) },
+                    onOpenRouteGroups = { onNavigate(Page.RouteGroups) },
+                    onOpenAppSplit = { onNavigate(Page.AppSplit) },
+                    onOpenPage = { onNavigate(it) },
+                    onBack = { onTabSelect(0) },
                 )
 
                 Page.Mode.name -> ModeScreen(
@@ -297,7 +393,13 @@ class MainActivity : ComponentActivity() {
                     onClearLogs = { EngineBridge.clearLogs() },
                     onPickApps = onPickApps,
                     onOpenLanShare = { onNavigate(Page.LanShare) },
-                    onOpenMode = { onNavigate(Page.Mode) },
+                    onOpenMode = { onTabSelect(2) },
+                    onOpenRules = { onNavigate(Page.Rules) },
+                    onOpenRouteGroups = { onNavigate(Page.RouteGroups) },
+                    onOpenAppSplit = { onNavigate(Page.AppSplit) },
+                    onOpenPage = { onNavigate(it) },
+                    initialRoutingExpanded = settingsRoutingOnce,
+                    onRoutingExpandedConsumed = onRoutingExpandedConsumed,
                     onBack = back,
                 )
 
@@ -308,12 +410,126 @@ class MainActivity : ComponentActivity() {
                     onBack = { onNavigate(Page.Settings) },
                 )
 
+                Page.Rules.name -> RuleCenterScreen(
+                    settings = settings,
+                    onChange = onSettingsChange,
+                    onBack = back,
+                )
+
+                Page.RouteGroups.name -> RouteGroupsScreen(
+                    settings = settings,
+                    onChange = onSettingsChange,
+                    onBack = back,
+                )
+
+                Page.AppSplit.name -> AppSplitScreen(
+                    settings = settings,
+                    onChange = onSettingsChange,
+                    onBack = back,
+                )
+
                 Page.About.name -> AboutScreen(state = state, lang = settings.lang, onBack = back)
                 Page.Privacy.name -> PrivacyScreen(lang = settings.lang, onBack = back)
                 Page.License.name -> LicenseScreen(lang = settings.lang, onBack = back)
                 Page.Update.name -> UpdateScreen(state = state, lang = settings.lang, onBack = back)
             }
         }
+    }
+
+    /** 底部 4 tab：主控 / 活动 / 提供商 / 设置。 */
+    private val MainTabs = listOf(
+        TabItem("主控", Icons.Filled.Home),
+        TabItem("活动", Icons.Filled.Timeline),
+        TabItem("提供商", Icons.Filled.Dns),
+        TabItem("设置", Icons.Filled.Settings),
+    )
+
+    /** ≥600dp 的左侧 80dp 导航栏。 */
+    @Composable
+    private fun WideRail(tab: Int, onSelect: (Int) -> Unit) {
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.width(80.dp).fillMaxHeight(),
+        ) {
+            Column(
+                // ≥600dp 左侧栏无固定高度、内容自上而下排、底部留白很大，标签不会像
+                // 底部栏那样被裁；但 edge-to-edge 下顶部 "Xehn" 会顶到状态栏，故让开它。
+                modifier = Modifier.fillMaxHeight().statusBarsPadding().padding(vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    "Xehn",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+                MainTabs.forEachIndexed { idx, item ->
+                    val isSelected = idx == tab
+                    Column(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .bouncyClickable { onSelect(idx) }
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(64.dp, 32.dp)
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                    else androidx.compose.ui.graphics.Color.Transparent,
+                                    RoundedCornerShape(16.dp),
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                item.icon,
+                                contentDescription = item.label,
+                                tint = if (isSelected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                        Text(
+                            item.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isSelected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /** ≥600dp 时顶部加状态灯。 */
+    @Composable
+    private fun WideTopStatus(state: VpnState, lang: String) {
+        val problems = statusProblems(state, lang)
+        Row(
+            // 这行原来顶在 y=0，跟系统状态栏同一条带：状态灯会压在系统
+            // 时间/电量图标上，露出的还是白色 windowBackground。
+            // 让开状态栏后它才是真正的顶栏，底色由外层 Column 的主题背景给。
+            modifier = Modifier.fillMaxWidth().statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Spacer(Modifier.weight(1f))
+            StatusLight(
+                label = if (problems.isEmpty()) "正常" else "${problems.size} 个问题",
+                problems = problems,
+            )
+        }
+    }
+
+    private fun statusProblems(state: VpnState, lang: String): List<String> = buildList {
+        if (!state.isConnected && !state.isBusy) add(if (lang == "en") "Not connected" else "未连接")
+        if (state.isConnected && state.exitInfoState == "failed") add(if (lang == "en") "Exit info failed" else "出口信息获取失败")
+        if (state.needRecover) add(if (lang == "en") "Session dead" else "会话已死，等重连")
     }
 
     /**

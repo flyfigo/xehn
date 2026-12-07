@@ -4,9 +4,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
@@ -45,8 +46,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ContentCopy
@@ -62,7 +61,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -80,12 +78,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.xiaohe.vpn.AppLang
 import com.xiaohe.vpn.AppSettings
+import com.xiaohe.vpn.BuildConfig
 import com.xiaohe.vpn.EngineBridge
 import com.xiaohe.vpn.PROTOCOLS
 import com.xiaohe.vpn.VpnState
@@ -106,7 +106,9 @@ import kotlin.math.sin
 private const val HOME_LOG_TAIL = 60
 
 /**
- * 极简首页：顶栏 + 连接仪表盘 + 核心指标卡 + 协议/节点快捷卡 + 日志抽屉入口。
+ * 主控（0.2.118 起，Bowel 样式）：地图在最上 → 此刻速度/谁在用两栏 →
+ * 分组策略 → 当前出口 → 刚刚；连接卡片固定在最下面（196 高，压低后）。
+ * 点一个 cell 就地展开、其余压成 52 高条；一次只展开一个。
  */
 @Composable
 fun HomeScreen(
@@ -115,8 +117,14 @@ fun HomeScreen(
     onToggle: () -> Unit,
     onProtoChange: (String) -> Unit,
     onNodeChange: (node: String, auto: Boolean) -> Unit = { _, _ -> },
-    onOpenMenu: () -> Unit,
     onToggleTheme: () -> Unit,
+    expandedCell: String?,
+    onExpandedChange: (String?) -> Unit,
+    onOpenRouteGroups: () -> Unit,
+    // 首页“分流策略”行：点开去设置页的“分流与路由规则”（策略选择器在那），
+    // 不再进路由组页——行上显示的是策略名（全局/绕过大陆/黑名单），目的地须与之对应。
+    onOpenPolicySettings: () -> Unit,
+    onOpenRules: () -> Unit,
 ) {
     val ctx = LocalContext.current
     val lang = settings.lang
@@ -152,42 +160,141 @@ fun HomeScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
-            .navigationBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+            .navigationBarsPadding(),
     ) {
         HomeTopBar(
             state = state,
             settings = settings,
-            onOpenMenu = onOpenMenu,
             onToggleTheme = onToggleTheme,
         )
 
-        Spacer(Modifier.height(14.dp))
-        ConnectDial(state = state, lang = lang, onToggle = onToggle)
-        Spacer(Modifier.height(18.dp))
+        // 董事会（0.2.118 起）：地图（最上）→ 分组策略 → 当前出口 → 刚刚；
+        // 点一个就地展开、其余压成 52 高条。
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // 地图区（Bowel 样式）：点阵地图 + 此刻速度/谁在用两栏 + 出口被挡提示。
+            MapSection(
+                state = state,
+                settings = settings,
+                lang = lang,
+                policyLabel = rulePolicyLabel(settings.rulePolicy, lang),
+                exitBlocked = settings.avoidCN && settings.isBlockedExitCountry(state.country),
+                onRetryExitInfo = { EngineBridge.refreshSubExitInfo(ctx) },
+            )
 
-        StatusCard(
-            state = state,
-            lang = lang,
-            onRetryExitInfo = { EngineBridge.refreshSubExitInfo(ctx) },
-        )
-        Spacer(Modifier.height(12.dp))
+            BoardCell(
+                title = "分组策略",
+                summary = "${rulePolicyLabel(settings.rulePolicy, lang)} · ${userRuleModeLabel(settings.userRuleMode, lang)}",
+                expanded = expandedCell == "policy",
+                onToggle = { onExpandedChange(if (expandedCell == "policy") null else "policy") },
+            ) {
+                NavSettingRow(
+                    title = tr(lang, "分流策略", "Policy"),
+                    value = rulePolicyLabel(settings.rulePolicy, lang),
+                    valueColor = MaterialTheme.colorScheme.primary,
+                    onClick = onOpenPolicySettings,
+                )
+                RowDivider()
+                NavSettingRow(
+                    title = tr(lang, "用户规则", "User rules"),
+                    value = userRuleModeLabel(settings.userRuleMode, lang),
+                    valueColor = MaterialTheme.colorScheme.primary,
+                    onClick = onOpenRules,
+                )
+                RowDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    MiniButton34(text = tr(lang, "路由组", "Route groups"), onClick = onOpenRouteGroups, modifier = Modifier.weight(1f))
+                    MiniButton34(text = tr(lang, "我的规则", "My rules"), onClick = onOpenRules, modifier = Modifier.weight(1f))
+                }
+            }
 
-        ConnectionCard(
+            // 当前出口：出口 IP + 被挡提示 + 延迟/协议/出口/节点/运营商/系统 VPN 明细。
+            BoardCell(
+                title = "当前出口",
+                summary = if (state.displayCountry.isNotBlank()) "${state.displayCountry} · ${state.displayIp}" else state.displayIp,
+                expanded = expandedCell == "exit",
+                onToggle = { onExpandedChange(if (expandedCell == "exit") null else "exit") },
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    IpPill(state = state, lang = lang, onRetry = { EngineBridge.refreshSubExitInfo(ctx) })
+                    if (settings.avoidCN && settings.isBlockedExitCountry(state.country)) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            tr(
+                                lang,
+                                "出口在中国（${state.country.uppercase()}）：Gemini 会报 1060，YouTube / X 无法使用。" +
+                                    (if (state.exitAvoidSkips > 0) "已尝试换端点 ${state.exitAvoidSkips} 次仍为 ${state.country.uppercase()}。" else "") +
+                                    "WARP 出口来自 Cloudflare 共享池，换端点不一定能换走；需要国外出口请用 OpenVPN / Psiphon。",
+                                "Exit is in China (${state.country.uppercase()}): Gemini reports 1060, YouTube/X won't work." +
+                                    (if (state.exitAvoidSkips > 0) " Tried ${state.exitAvoidSkips} other endpoints, still ${state.country.uppercase()}." else "") +
+                                    " WARP exits come from Cloudflare's shared pool, so switching endpoints may not help; use an OpenVPN/Psiphon exit for a non-CN exit.",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        )
+                    }
+                }
+                DetailRow(label = tr(lang, "延迟", "Latency"), value = if (state.isConnected) "${formatLatency(state.latencyMs)} · ${pingLabel(pingBars(state.latencyMs), true, lang)}" else "—")
+                RowDivider()
+                DetailRow(label = tr(lang, "协议", "Protocol"), value = protoLabel(settings.proto))
+                RowDivider()
+                DetailRow(label = tr(lang, "出口", "Exit"), value = when (state.egress) {
+                    "openvpn" -> "OpenVPN"
+                    "sub" -> tr(lang, "订阅出口", "Subscription")
+                    "psiphon" -> "Psiphon"
+                    else -> tr(lang, "直连出口", "Direct")
+                })
+                RowDivider()
+                DetailRow(label = tr(lang, "节点", "Node"), value = state.exitColo.ifBlank { "—" })
+                RowDivider()
+                DetailRow(label = tr(lang, "运营商", "ISP"), value = state.exitOrg.ifBlank { "—" })
+                RowDivider()
+                DetailRow(label = tr(lang, "系统 VPN", "System VPN"), value = if (state.vpnUp) tr(lang, "已建立", "Established") else tr(lang, "未建立", "Not established"))
+            }
+
+            BoardCell(
+                title = "刚刚",
+                summary = shownLogs.lastOrNull()?.trim()?.take(24) ?: "",
+                expanded = expandedCell == "recent",
+                onToggle = { onExpandedChange(if (expandedCell == "recent") null else "recent") },
+            ) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Text(
+                        shownLogs.lastOrNull()?.trim().orEmpty().ifBlank { tr(lang, "暂无日志", "No logs") },
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    MiniButton34(text = tr(lang, "查看全部日志", "All logs"), onClick = { showLogsSheet = true })
+                }
+            }
+        }
+
+        // 连接卡片（0.2.118 起）：放回最下面固定位置（0.2.117 曾放顶部，本轮按用户纠正
+        // 撤销）；地图在最上，卡片在最下。开关与按钮照常点按（连接/断开），高度已压到 196。
+        ControlCell(
             state = state,
             settings = settings,
+            lang = lang,
+            onToggle = onToggle,
             onOpenPicker = { showSelectorSheet = true },
         )
-        Spacer(Modifier.height(12.dp))
 
-        LogSummaryBar(
-            logs = shownLogs,
-            lang = lang,
-            onClick = { showLogsSheet = true },
-        )
-        Spacer(Modifier.height(24.dp))
     }
 
     if (showSelectorSheet) {
@@ -228,29 +335,29 @@ fun HomeScreen(
 private fun HomeTopBar(
     state: VpnState,
     settings: AppSettings,
-    onOpenMenu: () -> Unit,
     onToggleTheme: () -> Unit,
 ) {
     val lang = settings.lang
     val dark = settings.theme == "dark"
+    val problems = buildList {
+        if (!state.isConnected && !state.isBusy) add(tr(lang, "未连接", "Not connected"))
+        if (state.isConnected && state.exitInfoState == "failed") add(tr(lang, "出口信息获取失败", "Exit info failed"))
+        // 出口国家回避失败（0.2.116）：仍为回避国家时必须在问题列表里露出来，
+        // 不能只在日志里说 —— 用户首页看到「1 个问题」点开才知道为什么 Gemini 1060。
+        if (state.isConnected && settings.avoidCN && settings.isBlockedExitCountry(state.country)) add(tr(lang, "出口在中国（CN），Gemini/YouTube/X 可能不可用", "Exit is in China (CN); Gemini/YouTube/X may be unavailable"))
+        if (state.needRecover) add(tr(lang, "会话已死，等重连", "Session dead"))
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(horizontal = 16.dp)
             .padding(top = 6.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = onOpenMenu, modifier = Modifier.size(42.dp)) {
-            Icon(
-                Icons.Filled.Menu,
-                contentDescription = tr(lang, "菜单", "Menu"),
-                tint = MaterialTheme.colorScheme.onSurface,
-            )
-        }
-        Spacer(Modifier.width(4.dp))
         Text(
             "Xehn",
-            style = MaterialTheme.typography.titleLarge,
+            style = MaterialTheme.typography.headlineLarge,
             fontWeight = FontWeight.Bold,
             letterSpacing = 0.4.sp,
             maxLines = 1,
@@ -276,6 +383,10 @@ private fun HomeTopBar(
             )
         }
         Spacer(Modifier.weight(1f))
+        StatusLight(
+            label = if (problems.isEmpty()) tr(lang, "正常", "OK") else tr(lang, "${problems.size} 个问题", "${problems.size} issues"),
+            problems = problems,
+        )
         val themeInteraction = remember { MutableInteractionSource() }
         val themeScale = rememberSpringPressScale(themeInteraction, pressedScale = 0.9f)
         IconButton(
@@ -291,418 +402,6 @@ private fun HomeTopBar(
                 tint = MaterialTheme.colorScheme.primary,
             )
         }
-    }
-}
-
-@Composable
-private fun ConnectDial(state: VpnState, lang: String, onToggle: () -> Unit) {
-    val connected = state.isConnected
-    val busy = state.isBusy
-    val isError = state.state == "error"
-
-    val accent by animateColorAsState(
-        targetValue = when {
-            connected -> MaterialTheme.colorScheme.primary
-            busy -> MaterialTheme.colorScheme.secondary
-            isError -> MaterialTheme.colorScheme.error
-            else -> MaterialTheme.colorScheme.primary
-        },
-        animationSpec = tween(320),
-        label = "dialAccent",
-    )
-    val surfaceBg by animateColorAsState(
-        targetValue = if (connected) accent else MaterialTheme.colorScheme.surface,
-        animationSpec = tween(320),
-        label = "dialBg",
-    )
-    val iconTint by animateColorAsState(
-        targetValue = if (connected) Color.White else if (isError) MaterialTheme.colorScheme.error else accent,
-        animationSpec = tween(260),
-        label = "dialIconTint",
-    )
-    val shadowDp by animateDpAsState(
-        targetValue = when {
-            connected -> 10.dp
-            busy -> 5.dp
-            else -> 3.dp
-        },
-        animationSpec = tween(320),
-        label = "dialElevation",
-    )
-    val connectedRingSweep by animateFloatAsState(
-        targetValue = if (connected) 360f else 0f,
-        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
-        label = "dialRingSweep",
-    )
-    val iconScale by animateFloatAsState(
-        targetValue = if (connected) 1.08f else 1f,
-        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
-        label = "dialIconScale",
-    )
-
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressScale = rememberSpringPressScale(interactionSource, pressedScale = 0.92f)
-
-    // **0.2.107：连接中恢复转动。**
-    //
-    // 时间线（真机，全部有日志/截图）：
-    //   · 0.2.106（15:01 构建，已含「静态拨盘」）→ 15:05 第一次连接**照样卡死**；
-    //     用户原话：「一直都是卡在连接中一动不动，没有任何动画了」。
-    //     → 无限动画**不是**卡死的充分条件，静态化反而多出一个「看着像死了」的 bug。
-    //   · 同一份 22 秒日志里真正的放大器是日志管线：106912 行
-    //     `write ICMPv4 echo request`（≈5000 行/秒），每行一次 Log.i + 文件 flush，
-    //     都在同一把锁里 —— 主线程任何一次 note() 都要排队。已在 VpnLog 加限流闸门。
-    //
-    // 所以这里恢复必要的动效，但把**帧成本**降到最低：
-    //   · 只在 busy 时转动（Animatable + LaunchedEffect，空闲时一个帧都不提交，
-    //     比原来的常驻 InfiniteTransition 更省）；
-    //   · 周期 2.2s，观感够用，重复帧更少；
-    //   · 呼吸由同一角度推出来，不额外起动画；
-    //   · 已连接仍是一次性 480ms 满环动画。
-    val spin = remember { Animatable(0f) }
-    LaunchedEffect(busy) {
-        if (!busy) {
-            spin.snapTo(0f)
-            return@LaunchedEffect
-        }
-        while (true) {
-            spin.snapTo(0f)
-            spin.animateTo(360f, tween(durationMillis = 2200, easing = LinearEasing))
-        }
-    }
-    val spinAngle = spin.value
-    val orbitalSweep = 120f
-    val breath = if (busy) ((sin(spinAngle * Math.PI / 180.0) + 1.0) / 2.0).toFloat() else 0f
-
-    val glowAlpha by animateFloatAsState(
-        targetValue = when {
-            connected -> 0.26f
-            busy -> 0.22f
-            isError -> 0.12f
-            else -> 0f
-        },
-        animationSpec = tween(320),
-        label = "dialGlowAlpha",
-    )
-
-    val outlineTrackColor = MaterialTheme.colorScheme.outlineVariant
-
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(
-            modifier = Modifier.size(164.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            // Smooth radial ambient aura (zero hard bullseye step circles)
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                if (glowAlpha > 0.01f) {
-                    val auraScale = if (connected || busy) 0.94f + 0.06f * breath else 0.92f
-                    val r = (size.minDimension / 2f) * auraScale
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            0.0f to accent.copy(alpha = glowAlpha),
-                            0.55f to accent.copy(alpha = glowAlpha * 0.35f),
-                            1.0f to Color.Transparent,
-                            radius = r,
-                        ),
-                        radius = r,
-                    )
-                }
-            }
-
-            // Outer precision progress / status ring
-            Canvas(modifier = Modifier.size(124.dp)) {
-                val strokePx = 2.4.dp.toPx()
-                drawArc(
-                    color = if (busy || connected) accent.copy(alpha = 0.16f)
-                    else outlineTrackColor.copy(alpha = 0.55f),
-                    startAngle = 0f,
-                    sweepAngle = 360f,
-                    useCenter = false,
-                    style = Stroke(width = 1.6.dp.toPx()),
-                )
-                if (busy) {
-                    drawArc(
-                        color = accent,
-                        startAngle = spinAngle - 90f,
-                        sweepAngle = orbitalSweep,
-                        useCenter = false,
-                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
-                    )
-                } else if (connectedRingSweep > 1f) {
-                    drawArc(
-                        color = accent,
-                        startAngle = -90f,
-                        sweepAngle = connectedRingSweep,
-                        useCenter = false,
-                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
-                    )
-                } else if (isError) {
-                    drawArc(
-                        color = accent.copy(alpha = 0.7f),
-                        startAngle = 0f,
-                        sweepAngle = 360f,
-                        useCenter = false,
-                        style = Stroke(width = 1.8.dp.toPx()),
-                    )
-                }
-            }
-
-            val corePulse = if (busy) 0.985f + 0.02f * breath else 1f
-            Surface(
-                onClick = onToggle,
-                interactionSource = interactionSource,
-                shape = CircleShape,
-                color = surfaceBg,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = when {
-                        connected -> Color.White.copy(alpha = 0.24f)
-                        isError -> accent.copy(alpha = 0.65f)
-                        else -> outlineTrackColor.copy(alpha = 0.9f)
-                    },
-                ),
-                shadowElevation = shadowDp,
-                modifier = Modifier
-                    .size(102.dp)
-                    .graphicsLayer {
-                        scaleX = pressScale * corePulse
-                        scaleY = pressScale * corePulse
-                    },
-            ) {
-                Box(
-                    modifier = if (connected) {
-                        Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(accent, accent.copy(alpha = 0.85f))
-                                )
-                            )
-                    } else {
-                        Modifier.fillMaxSize()
-                    },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        Icons.Filled.PowerSettingsNew,
-                        contentDescription = tr(lang, "连接开关", "Toggle connection"),
-                        tint = iconTint,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .graphicsLayer {
-                                scaleX = iconScale
-                                scaleY = iconScale
-                            },
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(6.dp))
-        val statusText = statusTitle(state, lang)
-        AnimatedContent(
-            targetState = Triple(statusText, state.state, connected),
-            transitionSpec = {
-                (fadeIn(tween(200)) + slideInVertically(tween(200)) { it / 4 }) togetherWith
-                    (fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it / 4 })
-            },
-            label = "dialStatusTransition",
-        ) { (labelText, st, isConn) ->
-            val stError = st == "error"
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Box(
-                    Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(
-                            when {
-                                isConn -> accent
-                                st == "connecting" || st == "stopping" -> accent
-                                stError -> MaterialTheme.colorScheme.error
-                                else -> MaterialTheme.colorScheme.outline
-                            }
-                        ),
-                )
-                Text(
-                    labelText,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = when {
-                        isConn -> MaterialTheme.colorScheme.primary
-                        stError -> MaterialTheme.colorScheme.error
-                        else -> MaterialTheme.colorScheme.onSurface
-                    },
-                )
-            }
-        }
-        if (isError && state.message.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Text(
-                state.message,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(AppRadius.Pill))
-                    .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f))
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun StatusCard(
-    state: VpnState,
-    lang: String,
-    onRetryExitInfo: () -> Unit,
-) {
-    GroupedCard {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            IpPill(state = state, lang = lang, onRetry = onRetryExitInfo)
-
-            Spacer(Modifier.height(16.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                MetricCell(
-                    modifier = Modifier.weight(1f),
-                    label = tr(lang, "时长", "Uptime"),
-                    value = formatUptime(state.uptimeMs),
-                    mono = true,
-                )
-                VerticalDivider(
-                    modifier = Modifier.height(32.dp),
-                    thickness = 0.6.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant,
-                )
-                SpeedCell(
-                    modifier = Modifier.weight(1f),
-                    down = true,
-                    bps = if (state.isConnected) state.downBps else 0L,
-                    total = state.downTotal,
-                )
-                VerticalDivider(
-                    modifier = Modifier.height(32.dp),
-                    thickness = 0.6.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant,
-                )
-                SpeedCell(
-                    modifier = Modifier.weight(1f),
-                    down = false,
-                    bps = if (state.isConnected) state.upBps else 0L,
-                    total = state.upTotal,
-                )
-            }
-
-            if (state.isConnected) {
-                Spacer(Modifier.height(14.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    StatusPill(
-                        text = if (state.vpnUp) {
-                            tr(lang, "系统 VPN", "System VPN")
-                        } else {
-                            tr(lang, "VPN 未启用", "VPN inactive")
-                        },
-                        containerColor = if (state.vpnUp) MaterialTheme.colorScheme.tertiaryContainer
-                        else MaterialTheme.colorScheme.errorContainer,
-                        contentColor = if (state.vpnUp) MaterialTheme.colorScheme.onTertiaryContainer
-                        else MaterialTheme.colorScheme.onErrorContainer,
-                        dotColor = if (state.vpnUp) MaterialTheme.colorScheme.tertiary
-                        else MaterialTheme.colorScheme.error,
-                    )
-                    if (state.egress.isNotEmpty()) {
-                        StatusPill(
-                            text = when (state.egress) {
-                                "openvpn" -> "OpenVPN"
-                                "sub" -> tr(lang, "订阅出口", "Subscription")
-                                else -> "Psiphon"
-                            },
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MetricCell(
-    modifier: Modifier,
-    label: String,
-    value: String,
-    mono: Boolean = false,
-) {
-    Column(
-        modifier = modifier.padding(horizontal = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text(
-            value,
-            style = MaterialTheme.typography.titleSmall.copy(
-                fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
-            ),
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun SpeedCell(
-    modifier: Modifier,
-    down: Boolean,
-    bps: Long,
-    total: Long,
-) {
-    Column(
-        modifier = modifier.padding(horizontal = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                if (down) Icons.Filled.ArrowDownward else Icons.Filled.ArrowUpward,
-                contentDescription = null,
-                tint = if (down) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(13.dp),
-            )
-            Spacer(Modifier.width(3.dp))
-            Text(
-                formatBps(bps),
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
-        }
-        Spacer(Modifier.height(2.dp))
-        Text(
-            formatBytes(total),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-        )
     }
 }
 
@@ -756,147 +455,29 @@ private fun IpPill(state: VpnState, lang: String, onRetry: () -> Unit) {
     }
 }
 
+/** 明细行（0.2.118 起，"当前出口"区用）：左标签右数值，数值右对齐单行省略。 */
 @Composable
-private fun ConnectionCard(
-    state: VpnState,
-    settings: AppSettings,
-    onOpenPicker: () -> Unit,
-) {
-    val lang = settings.lang
-    GroupedCard {
-        if (settings.isSubscription) {
-            val currentNode = if (settings.subNodeAuto) {
-                tr(lang, "自动（最快）", "Auto (Fastest)")
-            } else {
-                settings.subSelectedNode.ifBlank { tr(lang, "自动（最快）", "Auto (Fastest)") }
-            }
-            NavSettingRow(
-                title = tr(lang, "节点", "Node"),
-                value = currentNode,
-                valueColor = MaterialTheme.colorScheme.primary,
-                onClick = onOpenPicker,
-            )
-        } else {
-            NavSettingRow(
-                title = tr(lang, "连接协议", "Protocol"),
-                value = protoLabel(settings.proto),
-                valueColor = MaterialTheme.colorScheme.primary,
-                onClick = onOpenPicker,
-            )
-        }
-        RowDivider()
-        LatencyRow(state = state, lang = lang)
-    }
-}
-
-@Composable
-private fun LatencyRow(state: VpnState, lang: String) {
-    val bars = pingBars(state.latencyMs)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+private fun DetailRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                tr(lang, "延迟", "Latency"),
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                if (state.isConnected) formatLatency(state.latencyMs) else "—",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                pingLabel(bars, state.isConnected, lang),
-                style = MaterialTheme.typography.labelMedium,
-                color = if (state.isConnected && bars >= 3) MaterialTheme.colorScheme.tertiary
-                else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Spacer(Modifier.height(10.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            repeat(4) { i ->
-                val active = state.isConnected && i < bars
-                val barColor by animateColorAsState(
-                    targetValue = if (active) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.outlineVariant,
-                    animationSpec = tween(220),
-                    label = "latencyBar$i",
-                )
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .height(5.dp)
-                        .background(barColor, RoundedCornerShape(3.dp)),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun LogSummaryBar(
-    logs: List<String>,
-    lang: String,
-    onClick: () -> Unit,
-) {
-    val latest = logs.lastOrNull()?.trim().orEmpty()
-    GroupedCard {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(onClick = onClick)
-                .padding(horizontal = 16.dp, vertical = 13.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                Icons.Outlined.Terminal,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    tr(lang, "运行日志", "Logs"),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                if (latest.isNotEmpty()) {
-                    Text(
-                        latest,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            Spacer(Modifier.width(8.dp))
-            Surface(
-                shape = RoundedCornerShape(AppRadius.Pill),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-            ) {
-                Text(
-                    "${logs.size}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                )
-            }
-            Spacer(Modifier.width(4.dp))
-            Icon(
-                Icons.Filled.ChevronRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
-            )
-        }
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -1111,21 +692,43 @@ private fun LogBottomSheet(
         val text = EngineBridge.logsText()
         if (text.isBlank()) {
             EngineBridge.note("[ui] 没有可分享的日志")
+            Toast.makeText(ctx, tr(lang, "没有可分享的日志", "No logs to share"), Toast.LENGTH_SHORT).show()
         } else {
             try {
                 val dir = File(ctx.cacheDir, "logs").apply { mkdirs() }
-                val f = File(dir, "xhwarp-log-${logStamp()}.txt").apply { writeText(text) }
+                // 文件名带版本号 + 时间戳：收到文件的人一眼能对上版本。
+                val f = File(dir, "xehn-log-${BuildConfig.VERSION_NAME}-${logStamp()}.log")
+                    .apply { writeText(text) }
                 val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
                 val send = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
+                    // 注意：不要用 "text/plain"。微信/QQ 收到 text/plain 会走
+                    // 文本分享路径、直接丢弃 EXTRA_STREAM，文件到不了对方手
+                    // 里 —— 0.2.115 真机上「分享」点了等于没点，最可能的下游
+                    // 原因就是这个（chooser 正常弹出、日志也记了成功，但文件
+                    // 没出去；真机待验证）。"*/*" + EXTRA_STREAM 才是明确的
+                    // 文件分享，微信文件、Gmail 附件、文件管理保存都按文件接。
+                    type = "*/*"
                     putExtra(Intent.EXTRA_STREAM, uri)
-                    putExtra(Intent.EXTRA_SUBJECT, "xhwarp 日志")
+                    putExtra(Intent.EXTRA_SUBJECT, "xehn 日志")
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                ctx.startActivity(Intent.createChooser(send, tr(lang, "分享运行日志", "Share logs")))
-                EngineBridge.note("[ui] 已准备分享日志（${text.lineSequence().count()} 行）")
+                val canShare = ctx.packageManager.queryIntentActivities(
+                    send, PackageManager.MATCH_DEFAULT_ONLY,
+                ).isNotEmpty()
+                if (!canShare) {
+                    EngineBridge.note("[ui] 日志分享失败：没有可接收分享的应用")
+                    Toast.makeText(ctx, tr(lang, "没有可分享日志的应用", "No app available to share logs"), Toast.LENGTH_LONG).show()
+                } else {
+                    ctx.startActivity(Intent.createChooser(send, tr(lang, "分享运行日志", "Share logs")))
+                    EngineBridge.note("[ui] 已准备分享日志（${text.lineSequence().count()} 行）")
+                }
             } catch (t: Throwable) {
                 EngineBridge.note("[ui] 日志分享失败：${t.message}")
+                Toast.makeText(
+                    ctx,
+                    tr(lang, "日志分享失败：${t.message}", "Failed to share logs: ${t.message}"),
+                    Toast.LENGTH_LONG,
+                ).show()
             }
         }
     }
@@ -1200,6 +803,125 @@ private fun LogBottomSheet(
 
 private fun logStamp(): String =
     SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+
+/**
+ * 控制 cell：置于最下面固定位置（0.2.118 起，用户纠正：0.2.117 曾放顶部，本轮撤销），196 高（0.2.118 起压低：内边距 14→10、行距 10→8、
+ * IP 字号 headlineLarge→headlineMedium、按钮 44→40 高、分组行 52+16→40+8 可点区仍 48 高）。
+ * 出口大标题 + 状态行 + 接管总开关 + 分组名可点开换分组。
+ */
+@Composable
+private fun ControlCell(
+    state: VpnState,
+    settings: AppSettings,
+    lang: String,
+    onToggle: () -> Unit,
+    onOpenPicker: () -> Unit,
+) {
+    val groupName = if (settings.isSubscription) {
+        if (settings.subNodeAuto) tr(lang, "自动（最快）", "Auto (Fastest)") else settings.subSelectedNode.ifBlank { tr(lang, "自动（最快）", "Auto (Fastest)") }
+    } else {
+        protoLabel(settings.proto)
+    }
+    Surface(
+        color = bowelPalette().card,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier.fillMaxWidth().height(196.dp),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    state.displayIp.ifBlank { tr(lang, "未连接", "Not connected") },
+                    style = MaterialTheme.typography.headlineMedium.copy(fontFamily = FontFamily.Monospace),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                StatusPill(
+                    text = if (state.isConnected) {
+                        if (settings.isProxyMode) "SOCKS5" else "VPN"
+                    } else {
+                        tr(lang, "空闲", "Idle")
+                    },
+                    containerColor = if (state.isConnected) MaterialTheme.colorScheme.tertiaryContainer
+                    else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (state.isConnected) MaterialTheme.colorScheme.onTertiaryContainer
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    dotColor = if (state.isConnected) MaterialTheme.colorScheme.tertiary else null,
+                )
+            }
+            Text(
+                "${statusTitle(state, lang)}${if (state.displayCountry.isNotBlank()) " · ${state.displayCountry}" else ""}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                PrimaryButton44(
+                    text = when {
+                        state.isBusy -> tr(lang, "连接中…（点按取消）", "Connecting… (tap to cancel)")
+                        state.isConnected -> tr(lang, "断开连接", "Disconnect")
+                        else -> tr(lang, "连接", "Connect")
+                    },
+                    onClick = onToggle,
+                    modifier = Modifier.weight(1f),
+                    height = 40.dp,
+                )
+                Box(
+                    modifier = Modifier.size(AppSizes.SwitchW, AppSizes.SwitchH),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    androidx.compose.material3.Switch(
+                        checked = state.isConnected,
+                        onCheckedChange = { onToggle() },
+                        modifier = Modifier.graphicsLayer {
+                            scaleX = 48f / 52f
+                            scaleY = 28f / 32f
+                        },
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp)
+                    .clickable(onClick = onOpenPicker)
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    tr(lang, "分组", "Group"),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    groupName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    Icons.Filled.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+private fun rulePolicyLabel(policy: String, lang: String): String = when (policy) {
+    "bypass-cn" -> tr(lang, "绕过大陆", "Bypass CN")
+    "blacklist" -> tr(lang, "黑名单", "Blacklist")
+    else -> tr(lang, "全局", "Global")
+}
 
 private fun statusTitle(s: VpnState, lang: String): String = when {
     s.isConnected -> tr(lang, "已连接", "Connected")

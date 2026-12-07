@@ -109,6 +109,45 @@ func ensureOuterAccount(ctx context.Context, o Options) (*account, error) {
 	return &a, nil
 }
 
+// outerCandidates 选外层端点：v4 优先，v6 只作后备。
+//
+// 为什么外层不能走 v6（MTU 账，0.2.116）：嵌套开销 nestedOverhead=80 是按 v4
+// 外层算的（20 外层 IP + 8 UDP + 16 WG 头 + 16 标签 + ≤15 载荷填充）。v6 外层
+// 光 IP 头就 40 字节，开销变成 95：内层 1200 补到 1200 +32 头标签 +48 v6 =
+// 1280，正好顶满外层 MTU、零余量，再经外层 WG 封装（+32 头标签 +48 v6）=
+// 1360 > 1280 的 v6 路径 MTU，满尺寸包全丢 —— 握手包（~150 字节）能过、
+// 数据包全死，和 0.2.101 的故障一模一样。masque-x2 的外层同样只走 v4
+// （masque_nest.go），同一道理。
+//
+// v4 全灭时才试 v6：纯 v6 网络下 v4 外层一个都握不上，v6 外层至少能让握手
+// 过去（小包不受 MTU 影响），比直接失败强。内层端点不受影响：内层 UDP 的
+// 目标地址族由用户 IPv6 设置定，与外层传输地址族无关。
+//
+// 实现方式是临时换全局 pools（candidates 只认它）：调用前后各恢复一次，
+// 钉死 Through 时直接走 candidates（它不看池子）。
+func outerCandidates(o Options) ([]netip.Addr, error) {
+	if o.Endpoint != "" {
+		return candidates(o)
+	}
+	saved := pools
+	pools = poolsV4
+	v4, err := candidates(o)
+	pools = saved
+	if err != nil {
+		return nil, err
+	}
+	if !o.IPv6 {
+		return v4, nil
+	}
+	pools = poolsV6
+	v6, verr := candidates(o)
+	pools = saved
+	if verr != nil {
+		return v4, nil
+	}
+	return append(v4, v6...), nil
+}
+
 // dialOuter 拨外层隧道并返回一个挂好的 nest。外层只是载体，不进系统 tun：
 // 这里临时把 tunFD 清成 0 强制走 netstack，建完再恢复，内层隧道仍按调用方
 // 的 tunFD 决定数据面。
@@ -148,9 +187,11 @@ func dialOuter(ctx context.Context, o Options) (*nest, error) {
 	}
 
 	// 外层端点：钉了 Through 就只试它，否则按 v4/v6 偏好从池子里选。
+	// 外层候选先 v4 后 v6（见 outerCandidates）：v6 外层装不下嵌套封装，
+	// 满尺寸内层包会被静默丢掉；v4 全灭时 v6 至少能让握手过去。
 	outerOpts := o
 	outerOpts.Endpoint = o.Through
-	cands, err := candidates(outerOpts)
+	cands, err := outerCandidates(outerOpts)
 	if err != nil {
 		tn.Close()
 		outerAcct = nil
@@ -175,8 +216,15 @@ func dialOuter(ctx context.Context, o Options) (*nest, error) {
 			// 判据有两条，先强后弱：真实 HTTPS（最接近「用户能不能上网」），
 			// 失败时再用隧道内 ICMP 复核 —— 某些出口会把 /meta 拒掉，那不是隧道
 			// 的问题，只看第一条会把能用的外层误杀。
+			//
+			// 0.2.116：HTTPS 这一档必须用**严格**口径。宽松口径（egressProbe）
+			// 在「隧道内 TCP 连上了、HTTPS 一个字节都没回来」时也判通过 ——
+			// 对单层会话那是「慢端点别误杀」，对外层载体却是致命的：内层握手是
+			// UDP，TCP SYN 能过不代表 UDP/IP 转发是活的；外层一旦是这种半死
+			// 状态，内层每个端点都会握手超时，日志却写着「外层已上线」，完全
+			// 误导排查。严格口径下 HTTPS 没跑完就判不过，只剩 ICMP 复核能救。
 			outerOK := false
-			if _, passed := egressProbe(ctx, tn, o.VerifyTimeout); passed {
+			if _, _, passed := egressProbeReasonStrict(ctx, tn, o.VerifyTimeout, true); passed {
 				outerOK = true
 			} else if st := tn.stack(); st != nil {
 				if _, loss, _ := st.tunnelPing(4, o.VerifyTimeout); loss < 1 {
@@ -198,7 +246,8 @@ func dialOuter(ctx context.Context, o Options) (*nest, error) {
 				outerAcct = nil
 				return nil, fmt.Errorf("外层设备缺 %s 地址：%v", famName(o.IPv6), perr)
 			}
-			o.report(fmt.Sprintf("外层 %s 端点 %s 已上线", run.name, ep))
+			o.report(fmt.Sprintf("外层 %s 端点 %s 已上线（外层 MTU %d，内层 MTU %d）",
+				run.name, ep, tunnelMTUFor(false, tunMTU), tunnelMTUFor(true, tunMTU)))
 			return &nest{tunnel: tn, net: tn.stack().tnet, local: local, endpoint: ep}, nil
 		}
 	}
@@ -237,7 +286,7 @@ func dialWWarp(ctx context.Context, o Options) (*Session, error) {
 	s, err := dialWGTunnel(ctx, inner, run)
 	if err != nil {
 		teardown()
-		return nil, err
+		return nil, fmt.Errorf("内层失败（外层 %s 已按严格口径验证通过）: %w", ost.endpoint, err)
 	}
 	s.outer = ost
 	return s, nil

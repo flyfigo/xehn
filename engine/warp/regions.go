@@ -99,6 +99,43 @@ func RegionOffered(list []string, cc string) bool {
 	return false
 }
 
+// NormalizeAvoidCountries 把「避开出口国家」的输入规整成 ISO-3166-1 alpha-2
+// （大写）列表：逗号/空格/分号分隔，只留合法的两位字母，去重、保序。
+//
+// 用在 WARP 出口国家回避上（见 session.go）：连上后拿 trace 的 loc 与这张表
+// 比对。空串 = 不回避。非法项直接丢掉，不报错 —— 设置里多打一个字符不该
+// 让整次连接失败。
+func NormalizeAvoidCountries(csv string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, f := range strings.FieldsFunc(csv, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\n' || r == '\t'
+	}) {
+		cc := NormalizeRegion(f)
+		if cc == "" || seen[cc] {
+			continue
+		}
+		seen[cc] = true
+		out = append(out, cc)
+	}
+	return out
+}
+
+// CountryAvoided 判定一个出口国家是否在回避表里。国家码为空（没拿到出口
+// 信息）时不算回避 —— 没有证据不能否决一个已经通过出口验证的端点。
+func CountryAvoided(country string, avoid []string) bool {
+	cc := NormalizeRegion(country)
+	if cc == "" || len(avoid) == 0 {
+		return false
+	}
+	for _, a := range avoid {
+		if a == cc {
+			return true
+		}
+	}
+	return false
+}
+
 // normalizeRegions 去重 + 只留合法的两位字母 + 排序（日志与 UI 都按字母序，
 // 两次上报之间的顺序差异不会造成无谓的「列表变了」）。
 func normalizeRegions(in []string) []string {

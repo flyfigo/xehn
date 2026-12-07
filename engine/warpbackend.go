@@ -53,6 +53,11 @@ type warpBackend struct {
 	// Psiphon 期望的落地地区（"" = 自动，否则 ISO-2 大写）。只影响下一次连接：
 	// tunnel-core 的 EgressRegion 是启动参数，改不了运行中的会话。
 	psiphonRegion string
+	// 回避的出口国家（ISO-2 大写，如 "CN"，见 warp.NormalizeAvoidCountries）。
+	// 只影响下一次 WARP 直连（主 Dial）：端点验证通过后出口国家在表里就换
+	// 下一个端点重试；OpenVPN / Psiphon 的上游拨号不传（最终出口是它们，
+	// 不是 WARP）。空 = 不回避。
+	avoidCountries []string
 	// 本地 SOCKS5 监听地址（"host:port"，"" = 不开）。
 	// 「仅代理」模式靠它给用户一个入口；VPN 模式它是「本地代理 / 局域网共享」的
 	// 入口（以前这里被 `stack() != nil` 挡住，VPN 模式下等于永远不开）。
@@ -645,7 +650,7 @@ func (b *warpBackend) connectOpenVPNWithUnderlay(
 			b.mu.Lock()
 			b.session = sess
 			b.mu.Unlock()
-			return Result{ExitIP: sess.ExitIP, Country: exitCountry, Endpoint: sess.Endpoint, Egress: "openvpn"}, nil
+			return Result{ExitIP: sess.ExitIP, Country: exitCountry, Endpoint: sess.Endpoint, Egress: "openvpn", AvoidSkips: sess.AvoidSkips}, nil
 		}
 		lastErr = err
 		report(fmt.Sprintf("节点 %s 失败：%v", id, err))
@@ -2144,6 +2149,15 @@ func (b *warpBackend) SetPsiphonRegion(region string) {
 	b.mu.Unlock()
 }
 
+// SetAvoidCountries 设置 WARP 直连时要回避的出口国家（逗号分隔的 ISO-2，
+// 如 "CN"；空 = 不回避）。只影响下一次连接，理由见字段注释。
+// 非法项由 warp.NormalizeAvoidCountries 直接丢掉。
+func (b *warpBackend) SetAvoidCountries(csv string) {
+	b.mu.Lock()
+	b.avoidCountries = warp.NormalizeAvoidCountries(csv)
+	b.mu.Unlock()
+}
+
 // accountPath 是缓存的账号文件。放在 App 的 filesDir 下，
 // 对应桌面版的 WARP_CLIENT_HOME/warpscout-account.json。
 func (b *warpBackend) accountPath() string {
@@ -2284,10 +2298,11 @@ func (b *warpBackend) connectPsiphon(
 	b.setSubEgressKind("psiphon")
 
 	return Result{
-		ExitIP:   sess.ExitIP,
-		Country:  sess.Country,
-		Endpoint: sess.Endpoint,
-		Egress:   "psiphon",
+		ExitIP:     sess.ExitIP,
+		Country:    sess.Country,
+		Endpoint:   sess.Endpoint,
+		Egress:     "psiphon",
+		AvoidSkips: sess.AvoidSkips,
 	}, nil
 }
 
@@ -4446,6 +4461,12 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 
 	// 3) 拨号 + 验证。fd 模式下这一步的出口验证是走**真实系统网络**做的，
 	//    所以它同时证明了「系统 VPN 真的在路由」，而不只是握手成功。
+	//
+	// 出口国家回避（0.2.116）只传给这一路主 Dial：OpenVPN / Psiphon 的上游
+	// 拨号不传（最终出口是它们，不是 WARP），订阅模式根本不走这里。
+	b.mu.Lock()
+	avoidCountries := b.avoidCountries
+	b.mu.Unlock()
 	sess, err := warp.Dial(ctx, warp.Options{
 		Proto:    req.Proto,
 		Endpoint: req.Endpoint,
@@ -4483,8 +4504,8 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 		// 于是取「第一个握手成功」的。KnownBps 让上一轮量到的速度能复用，
 		// SpeedTries=2 让本次能真比两个端点。
 		KnownBps: b.loadVerifiedBps(req.Proto, 8),
-		IPv6:   req.IPv6,
-		Sample: 2, // 14 个 /24 × 2 = 28 个候选
+		IPv6:     req.IPv6,
+		Sample:   2, // 14 个 /24 × 2 = 28 个候选
 		// 单次尝试短一点，才能在被墙的端口上快速换下一个；具体值来自设置。
 		HandshakeTimeout: handshake,
 		VerifyTimeout:    8 * time.Second,
@@ -4501,6 +4522,9 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 		SpeedTries: 3,
 		// 到点就报失败，不能让界面一直转。
 		Budget: 60 * time.Second,
+		// 出口国家回避（0.2.116）：验证通过后出口国家在表里就换下一个端点，
+		// 最多换 3 个（默认）；见 warp.Options.AvoidCountries 的注释。
+		AvoidCountries: avoidCountries,
 		// 只有 netstack 模式（「仅代理」）才会真的开这个监听；fd 模式下 Dial 会
 		// 自己跳过（整个系统已经在隧道里，多开一个端口没人用）。
 		SocksListen: socksListen,
@@ -4536,9 +4560,10 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 	b.mu.Unlock()
 
 	return Result{
-		ExitIP:   sess.ExitIP,
-		Country:  sess.Country,
-		Endpoint: sess.Endpoint,
+		ExitIP:     sess.ExitIP,
+		Country:    sess.Country,
+		Endpoint:   sess.Endpoint,
+		AvoidSkips: sess.AvoidSkips,
 	}, nil
 }
 

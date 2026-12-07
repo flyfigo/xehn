@@ -25,12 +25,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AltRoute
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Policy
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Rule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -84,6 +87,9 @@ enum class Page(val title: String, val titleEn: String, val icon: ImageVector) {
     Mode("模式", "Mode", Icons.Filled.SwapHoriz),
     Settings("设置", "Settings", Icons.Filled.Settings),
     LanShare("局域网共享", "LAN sharing", Icons.Filled.Share),
+    Rules("我的规则", "My rules", Icons.Filled.Rule),
+    RouteGroups("路由组", "Route groups", Icons.Filled.AltRoute),
+    AppSplit("应用分流", "App split", Icons.Filled.Apps),
     About("关于", "About", Icons.Filled.Info),
     Privacy("隐私政策", "Privacy", Icons.Filled.Policy),
     License("授权说明", "Licenses", Icons.Filled.Description),

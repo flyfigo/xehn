@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import java.io.File
+import java.math.BigInteger
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
@@ -27,6 +28,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -62,6 +64,12 @@ class WarpVpnService : VpnService() {
 
         /** 隧道里用的设备地址（Cloudflare WARP 会给设备一个 172.16.0.2/32）。 */
         private const val TUN_ADDR_V4 = "172.16.0.2"
+        /**
+         * tun v6 地址的**兜底**（拿不到账号地址时用）。首选是 WARP 账号注册到的
+         * v6 地址（见 [tunIPv6Address]）：WireGuard 按源地址认设备（cryptokey
+         * routing），内层包源地址不是账号地址会被对端丢弃 —— 旧代码一直用这个
+         * ULA 地址，就是「开了 IPv6、::/0 进了隧道、v6 照样不通」的根因。
+         */
         private const val TUN_ADDR_V6 = "fd00:1:fd00:1:fd00:1:fd00:1"
 
         /**
@@ -311,6 +319,12 @@ class WarpVpnService : VpnService() {
     }
 
     private var tunFd = -1
+
+    /**
+     * 本地 DNS 分流器（0.2.118 起，绕过大陆模式专用）。
+     * 每轮连接重建（CN 表可能已更新，成员判定要新鲜的）；服务停时在 shutdown() 里停掉。
+     */
+    private var dnsSplitter: DnsSplitter? = null
 
     /**
      * 系统 tun 的唯一持有者。
@@ -628,6 +642,21 @@ class WarpVpnService : VpnService() {
         //    那些 socket 必须在系统 VPN 建起来之前就被排除。
         EngineBridge.installProtector(this, this)
 
+        // DNS 分流（0.2.118）：绕过大陆下先起本地分流器，建 tun 时系统 DNS 指向它。
+        // 仅代理没有系统 tun、订阅模式由 mihomo 内核管 DNS，都不启动。
+        if (shouldSplitDns(s)) {
+            dnsSplitter?.stop()
+            dnsSplitter = DnsSplitter(
+                protectSocket = { sock -> runCatching { protect(sock) }.getOrDefault(false) },
+                isCNAddress = buildCNMembership(),
+                onLog = { EngineBridge.note(it) },
+            )
+            dnsSplitter?.start()
+        } else {
+            dnsSplitter?.stop()
+            dnsSplitter = null
+        }
+
         if (s.isProxyMode) {
             // 2) 仅代理：**不建系统 VPN**。tun fd 传 0，引擎退成 netstack，并把
             //    本地 SOCKS5 开在设置里的地址上（0.0.0.0 = 允许局域网访问）。
@@ -804,7 +833,12 @@ class WarpVpnService : VpnService() {
         // 分流规则必须在订阅模式与普通连接启动前都下发（此前放在 isSubscription return 之后，
         // 导致订阅模式始终拿不到 rulePolicy / ruleText）。
         e.setPsiphonRegion(s.exitRegion)
-        e.setRules(s.rulePolicy, s.ruleText)
+        e.setRules(s.rulePolicy, effectiveEngineRuleText(s, s.ruleText))
+        // 出口国家回避（0.2.116）：只对 WARP 直连生效（引擎只在主 Dial 里传），
+        // 关掉时传空串 = 不回避。订阅模式不走 WARP 直连，传了也没用。
+        // 注意：Kotlin 侧调 setAvoidCountries 依赖新版 engine.aar（Go 侧
+        // Engine.SetAvoidCountries），构建时代理须先重打 aar 再编 APK。
+        e.setAvoidCountries(if (s.avoidCN) s.exitBlockedCountries else "")
 
         // 2.5) 订阅模式：tun 已经建好，交给内嵌 mihomo 接管，不再走 connectLoop。
         //
@@ -1109,7 +1143,10 @@ class WarpVpnService : VpnService() {
             // 引擎只会把状态打成 error，它碰不到 tun fd（fd 归 ParcelFileDescriptor），
             // 不收的表现就是「界面显示连接失败，系统 VPN 图标却一直亮着」。
             val state = awaitConnectOutcome(e)
-            if (state == "connected") return
+            if (state == "connected") {
+                reportExitCountry(e, s)
+                return
+            }
             if (state == "idle" || state == "stopping") {
                 cleanupCancelled(generation)
                 return
@@ -1382,6 +1419,43 @@ class WarpVpnService : VpnService() {
         return "timeout"
     }
 
+    /**
+     * 连上之后报一次出口国家结论（0.2.116）。
+     *
+     * 引擎已经在拨号循环里做过回避重试（见 warp.Options.AvoidCountries），
+     * 这里只负责「说清楚」：回避成功（换了端点拿到非回避国家）报一次；
+     * 回避失败（仍为回避国家）必须明确说出影响 —— Gemini 1060、
+     * YouTube / X 不可用 —— 并指一条能换国家的路（OpenVPN / Psiphon 出口），
+     * 绝不能静默接受。不断开：隧道本身是通的（测速能跑满），
+     * 断掉只会让用户完全没网。
+     *
+     * OpenVPN 出口那条路不走这里：最终出口是用户自己选的节点国家，
+     * 节点选择时已经按国家过滤过，报了也是噪音。
+     */
+    private suspend fun reportExitCountry(e: com.xiaohe.engine.Engine_, s: AppSettings) {
+        EngineBridge.refresh(e)
+        val st = EngineBridge.state.value
+        if (!st.isConnected) return
+        val cc = st.country.trim().uppercase()
+        if (cc.isBlank()) {
+            EngineBridge.note("[vpn] 出口国家未拿到（本次不做回避判定）")
+            return
+        }
+        if (!s.avoidCN || !s.isBlockedExitCountry(cc)) {
+            if (st.exitAvoidSkips > 0) {
+                EngineBridge.note("[vpn] 出口已换成 ${st.exitIp}（$cc），共换端点 ${st.exitAvoidSkips} 次")
+            }
+            return
+        }
+        EngineBridge.note(
+            "[vpn] 出口仍为 $cc（${st.exitIp}" +
+                (if (st.exitAvoidSkips > 0) "，已尝试换端点 ${st.exitAvoidSkips} 次" else "") +
+                "）：Gemini 会报 1060「尚未在你所在地区推出」，YouTube / X 无法使用；" +
+                "WARP 出口 IP 来自 Cloudflare 共享池（104.28.x），换端点不一定能换走。" +
+                "需要国外出口请用 OpenVPN / Psiphon 出口。"
+        )
+    }
+
     /** 等引擎回到 idle/error，才能开始下一次 connect（状态机不允许从 stopping 直接连）。 */
     private suspend fun awaitIdle(e: com.xiaohe.engine.Engine_) {
         val deadline = System.currentTimeMillis() + 10_000
@@ -1626,6 +1700,30 @@ class WarpVpnService : VpnService() {
     }
 
     /**
+     * 系统 tun 上该配的 IPv6 地址：优先用 WARP 账号注册到的那个。
+     *
+     * 为什么不能一直用保留地址 fd00::1（见 [TUN_ADDR_V6] 的注释）：
+     * WireGuard 对端按内层源地址认设备，源地址不是账号注册的地址会被丢弃。
+     * v4 能用 172.16.0.2 是因为账号地址恰好就是它；v6 每个设备都不一样，
+     * 写死一个 ULA 等于让所有 v6 包在对端被丢 —— 这就是旧版「开了 IPv6、
+     * ::/0 也抓了、谷歌/YouTube 还是打不开」的根因（当时被记成「隧道没有
+     * v6 出口」，其实是源地址不对）。
+     *
+     * 账号在连接前已由 prepareAccounts 预注册好（见 startConnect），
+     * AccountJSON 里有 "ipv6" 字段；拿不到（未注册/字段为空/非法）时退回
+     * 保留地址并写一行日志，行为与旧版一致。
+     */
+    private fun tunIPv6Address(): String {
+        val registered = EngineBridge.accountIPv6()
+        if (registered != null) return registered
+        EngineBridge.note(
+            "[vpn] 未拿到 WARP 账号的 IPv6 地址，tun v6 暂用保留地址 $TUN_ADDR_V6" +
+                "（v6 流量可能无法出隧道；重连或重新注册后会再取）"
+        )
+        return TUN_ADDR_V6
+    }
+
+    /**
      * 引擎在 OpenVPN 握手完成后回调这里，用服务器下发的参数建系统 VPN。
      *
      * 与普通模式的差别只有三点：地址来自节点（不是 172.16.0.2）、MTU 用隧道 MTU、
@@ -1710,12 +1808,11 @@ class WarpVpnService : VpnService() {
                 // 路由策略复用同一套三档（全局/绕过大陆/黑名单）。
                 vpnStep("路由策略(${s.rulePolicy})") { applyRoutePolicy(b, s) }
 
-                // IPv6 只在用户开启时才抓：隧道没有 v6 出口时，抓进来等于黑洞，
-                // AAAA 优先的应用（Chrome/Google 系）会先卡到超时再回退 v4。
-                if (v.withV6 && s.ipv6) {
-                    vpnStep("addAddress($TUN_ADDR_V6)") { b.addAddress(TUN_ADDR_V6, 128) }
-                    vpnStep("addRoute(::/0)") { b.addRoute("::", 0) }
-                }
+                // IPv6 路由与 v4 并列（0.2.118 起）：绕过大陆下 ::/0 减去大陆 v6 段，
+                // 其余策略与旧版一致（全局全抓、黑名单只抓 proxy 段、关了就不抓）。
+                // 只在用户开启时才抓：隧道没有 v6 出口时，抓进来等于黑洞，
+                // AAAA 优先的应用会先卡到超时再回退 v4。
+                vpnStep("IPv6 路由") { applyV6RoutePolicy(b, s, v.withV6) }
                 vpnStep("DNS") { applyDnsGuard(b, s, pushedDns) }
                 vpnStep("分应用") { applySplit(b, s) }
                 // OpenVPN 包泵也在本进程：不排除自身就会被自己的 tun 抓走。
@@ -1964,12 +2061,9 @@ class WarpVpnService : VpnService() {
                 //
                 // 取舍：v6 关闭时不抓，v6 连接走物理网卡（属泄漏，但可用）。
                 // 要既不泄漏又可用，就把设置里的 IPv6 打开。
-                if (v.withV6 && s.ipv6) {
-                    vpnStep("addAddress($TUN_ADDR_V6)") { b.addAddress(TUN_ADDR_V6, 128) }
-                    vpnStep("addRoute(::/0)") { b.addRoute("::", 0) }
-                } else if (v.withV6 && !s.ipv6) {
-                    EngineBridge.note("[vpn] IPv6 未开启：不抓 ::/0（避免 AAAA 连接进隧道黑洞，导致网页打不开）")
-                }
+                // IPv6 路由与 v4 并列（0.2.118 起）：绕过大陆下 ::/0 减去大陆 v6 段，
+                // 其余策略与旧版一致；关了就不抓（见上面 v6 关闭时的取舍注释）。
+                vpnStep("IPv6 路由") { applyV6RoutePolicy(b, s, v.withV6) }
                 vpnStep("DNS") { applyDnsGuard(b, s, emptyList()) }
                 vpnStep("分应用") { applySplit(b, s) }
                 // 数据面内核和 App 在同一个进程里：必须把自己排除出 VPN，
@@ -2015,60 +2109,106 @@ class WarpVpnService : VpnService() {
      *
      * 大陆网段是运行时拉取的（engine/cnroutes.go），拉取发生在**连上之后**，
      * 所以这里可能还没数据 —— 那就按全局处理并写一行日志，不装作生效了。
+     *
+     * 用户规则（ruleText + userRulesJson 的 IP/CIDR 行，三档模式只决定
+     * user/订阅两个来源的冲突顺序，用户规则在任何一档都参与匹配）：
+     *  - bypass-cn：排除集 = CN表 − 用户 proxy 段 ＋ 用户 direct 段；
+     *  - 全局：direct 段从隧道挖掉；黑名单：只抓 proxy 段。
+     * 域名行在 TUN 层永远不生效（见 parseCustomRules 的丢弃报告）。
      */
     private fun applyRoutePolicy(b: Builder, s: AppSettings) {
         // 订阅模式下所有出口均由内嵌 mihomo 接管系统 tun 并执行 BypassCN / 自定义规则；
         // 系统 VPN 必须把流量全部导进 tun，避免域名规则或 CN 分流绕过内核。
+        // 用户规则的顺序（userRuleMode）由引擎侧的规则文本接线
+        // （EngineBridge.effectiveEngineRuleText），TUN 层这里只负责全量导流。
         if (s.isSubscription) {
             b.addRoute("0.0.0.0", 0)
             EngineBridge.note("[vpn] 分流=${s.rulePolicy}：由订阅内核统一按域名与网段执行")
             return
         }
+        // 自定义规则只解析一次：IP/CIDR 行进路由，域名/格式错误的行只报告不静默丢弃。
+        val report = parseCustomRules(s.ruleText)
+        if (report.dropped.isNotEmpty()) {
+            val shown = report.dropped.take(3).joinToString("；") { "第${it.lineNo}行 ${it.raw.trim()}（${it.reason}）" }
+            val rest = if (report.dropped.size > 3) "，等 ${report.dropped.size} 行" else ""
+            EngineBridge.note("[vpn] 自定义规则丢弃 ${report.dropped.size} 行：$shown$rest")
+        }
+        val userCidrs = effectiveUserCidrs(s, report)
         when (s.rulePolicy) {
             "bypass-cn" -> {
                 val cn = loadCNRoutes()
+                val excl = bypassExclusions(cn, userCidrs)
                 if (cn.isEmpty()) {
-                    EngineBridge.note(
-                        "[vpn] 分流=绕过大陆，但大陆路由表还没下载，本次按全局处理（连上后会自动拉取）"
-                    )
-                    b.addRoute("0.0.0.0", 0)
+                    // CN 表还没下载：本次按全局处理（连上后会自动拉取），但用户
+                    // direct 段仍排除 —— 排除集公式在 CN 表为空时退化成 direct 段。
+                    if (excl.excluded.isEmpty()) {
+                        EngineBridge.note(
+                            "[vpn] 分流=绕过大陆，但大陆路由表还没下载，本次按全局处理（连上后会自动拉取）"
+                        )
+                        b.addRoute("0.0.0.0", 0)
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        b.addRoute("0.0.0.0", 0)
+                        var excluded = 0
+                        for ((net, len) in excl.excluded) {
+                            runCatching {
+                                b.excludeRoute(
+                                    IpPrefix(InetAddress.getByAddress(intToBytes(net)), len)
+                                )
+                            }.onSuccess { excluded++ }
+                        }
+                        EngineBridge.note(
+                            "[vpn] 分流=绕过大陆，但大陆路由表还没下载，本次按全局处理" +
+                                "（连上后会自动拉取）；用户 direct 段仍排除 $excluded 条"
+                        )
+                    } else {
+                        val gaps = complementV4(excl.excluded)
+                        for ((net, len) in gaps) b.addRoute(intToIp(net), len)
+                        EngineBridge.note(
+                            "[vpn] 分流=绕过大陆，但大陆路由表还没下载，${gaps.size} 条补集路由" +
+                                "（API<33 无 excludeRoute；用户 direct 段已并入）"
+                        )
+                    }
                     return
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     b.addRoute("0.0.0.0", 0)
                     var excluded = 0
-                    for ((net, len) in cn) {
+                    for ((net, len) in excl.excluded) {
                         runCatching {
                             b.excludeRoute(
                                 IpPrefix(InetAddress.getByAddress(intToBytes(net)), len)
                             )
                         }.onSuccess { excluded++ }
                     }
-                    EngineBridge.note("[vpn] 分流=绕过大陆：全局 + 排除 $excluded 个大陆网段")
+                    EngineBridge.note(
+                        "[vpn] 分流=绕过大陆：全局 + 排除 ${excl.excluded.size} 个网段" +
+                            "（大陆 ${excl.cnCount} 条，被用户 proxy 段碰到 ${excl.cutCount} 条，" +
+                            "用户 direct 追加 ${excl.directCount} 条；实际排除 $excluded 条）"
+                    )
                 } else {
                     // API 24–32 没有 excludeRoute，只能加「CN 之外」的补集前缀。
-                    val gaps = complementV4(cn)
+                    val gaps = complementV4(excl.excluded)
                     for ((net, len) in gaps) b.addRoute(intToIp(net), len)
                     EngineBridge.note(
-                        "[vpn] 分流=绕过大陆：${gaps.size} 条补集路由（API<33 无 excludeRoute）"
+                        "[vpn] 分流=绕过大陆：${gaps.size} 条补集路由（API<33 无 excludeRoute；" +
+                            "大陆 ${excl.cnCount} 条，被用户 proxy 段碰到 ${excl.cutCount} 条，" +
+                            "用户 direct 追加 ${excl.directCount} 条）"
                     )
                 }
             }
             "blacklist" -> {
-                val proxied = parseProxyCIDRs(s.ruleText)
+                val proxied = userCidrs.proxy
                 if (proxied.isEmpty()) {
                     EngineBridge.note("[vpn] 分流=黑名单，但规则里没有 proxy 网段：本次不抓任何流量")
                 } else {
-                    for ((addr, len) in proxied) b.addRoute(addr, len)
+                    for ((addr, len) in proxied) b.addRoute(intToIp(addr), len)
                     EngineBridge.note("[vpn] 分流=黑名单：只抓 ${proxied.size} 个网段")
                 }
             }
             else -> {
                 // 全局：默认全走隧道，但规则里写 direct 的**网段**要挖掉。
                 // VPN 模式看不到域名，所以只有 IP/CIDR 形式的 direct 能在这里生效。
-                val direct = parseDirectCIDRs(s.ruleText).mapNotNull { (cidr, len) ->
-                    ipToInt(cidr)?.let { it to len }
-                }
+                val direct = userCidrs.direct
                 if (direct.isEmpty()) {
                     b.addRoute("0.0.0.0", 0)
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -2092,6 +2232,324 @@ class WarpVpnService : VpnService() {
         }
     }
 
+    /** 用户规则 JSON + 扁平 ruleText 里的 IP/CIDR 规则，按模式排好序后的有效集。 */
+    private data class EffectiveUserCidrs(
+        val proxy: List<Pair<Int, Int>>,
+        val direct: List<Pair<Int, Int>>,
+    )
+
+    /**
+     * 用户 IP/CIDR 规则的有效集（TUN 层用）。
+     *
+     * 来源有三档，按「先匹配到的为准」（逐 IP 的 first-match-wins）：
+     *  1. userRulesJson 里 source="user" 的 ip-cidr 规则；
+     *  2. userRulesJson 里 source="subscription" 的 ip-cidr 规则；
+     *  3. ruleText 里的 IP/CIDR 行（扁平双写，来源一律算 user；与 JSON 同目标
+     *     同动作时合并，与 JSON 冲突时以 JSON 为准）。
+     *
+     * 三档模式只决定 1、2 两档的冲突顺序（见 AppSettings.userRuleMode）：
+     *  - "user-first"：用户规则先匹配，订阅规则补位；
+     *  - "subscription"：订阅规则先匹配，用户规则补位；
+     *  - "user-only"：只用用户规则，忽略订阅规则。
+     * 无论哪一档，用户规则都参与匹配；CN 表是策略数据（不是订阅规则），
+     * 用户 proxy 段在 bypass-cn 下永远从排除集里挖回（见 [bypassExclusions]）。
+     * 域名/关键词/端口/应用等类型在 TUN 层没有对应的表达，不进这个集合。
+     */
+    private fun effectiveUserCidrs(s: AppSettings, report: CustomRuleReport): EffectiveUserCidrs {
+        val json = parseUserRulesJson(s.userRulesJson)
+        fun ints(rules: List<JsonUserRule>, action: String, source: String): List<Pair<Int, Int>> =
+            rules.filter { it.action == action && it.source == source }
+                .mapNotNull { ipCidrToPair(it.target) }
+        val jsonUserP = ints(json, "proxy", "user")
+        val jsonUserD = ints(json, "direct", "user")
+        val jsonSubP = ints(json, "proxy", "subscription")
+        val jsonSubD = ints(json, "direct", "subscription")
+        // ruleText 行算 user 来源；与 JSON 冲突时以 JSON 为准。
+        val textP = report.proxy.mapNotNull { (a, l) -> ipToInt(a)?.let { it to l } }
+        val textD = report.direct.mapNotNull { (a, l) -> ipToInt(a)?.let { it to l } }
+        val userP = canonicalizeCidrs(jsonUserP + subtractCidrs(textP, jsonUserD))
+        val userD = canonicalizeCidrs(jsonUserD + subtractCidrs(textD, jsonUserP))
+        val subP = canonicalizeCidrs(jsonSubP)
+        val subD = canonicalizeCidrs(jsonSubD)
+        return when (s.effectiveUserRuleMode) {
+            "user-only" -> EffectiveUserCidrs(userP, userD)
+            "subscription" -> EffectiveUserCidrs(
+                proxy = canonicalizeCidrs(subP + subtractCidrs(userP, subD)),
+                direct = canonicalizeCidrs(subD + subtractCidrs(userD, subP)),
+            )
+            else -> EffectiveUserCidrs( // "user-first"（默认也是这档）
+                proxy = canonicalizeCidrs(userP + subtractCidrs(subP, userD)),
+                direct = canonicalizeCidrs(userD + subtractCidrs(subD, userP)),
+            )
+        }
+    }
+
+    /** bypass-cn 的有效排除集及其口径（供日志）。 */
+    private data class BypassExclusions(
+        val excluded: List<Pair<Int, Int>>,
+        val cnCount: Int,
+        val cutCount: Int,
+        val directCount: Int,
+    )
+
+    /**
+     * bypass-cn 的有效排除集 = CN表 − 用户 proxy 段 ＋ 用户 direct 段。
+     *
+     * CN 表是策略数据（不是「订阅规则」）：用户规则在任何一档模式下都优先于它
+     * （订阅绝不能暂停用户规则；见 [effectiveUserCidrs] 的模式说明）。
+     * cutCount = 被用户 proxy 段碰到的 CN 条数（整段挖掉或只挖掉一部分都算碰到；
+     * 一段 proxy 可能只挖掉某条 CN 段的一部分，所以这只是个约数）。
+     */
+    private fun bypassExclusions(
+        cn: List<Pair<Int, Int>>,
+        user: EffectiveUserCidrs,
+    ): BypassExclusions {
+        val kept = if (user.proxy.isEmpty()) cn else subtractCidrs(cn, user.proxy)
+        val cutCount = if (user.proxy.isEmpty()) 0 else cn.count { c ->
+            user.proxy.any { q -> cidrsOverlap(c, q) }
+        }
+        val excluded = canonicalizeCidrs(kept + user.direct)
+        return BypassExclusions(
+            excluded = excluded,
+            cnCount = cn.size,
+            cutCount = cutCount,
+            directCount = user.direct.size,
+        )
+    }
+
+    /** 用户规则 JSON + 扁平 ruleText 里的 v6 IP/CIDR 规则，按模式排好序后的有效集。 */
+    private data class EffectiveUserCidrsV6(
+        val proxy: List<Pair<BigInteger, Int>>,
+        val direct: List<Pair<BigInteger, Int>>,
+    )
+
+    /**
+     * 用户 v6 IP/CIDR 规则的有效集（TUN 层用，与 v4 版 [effectiveUserCidrs] 同构）。
+     * ruleText 行在 report 里是 (字面量, 前缀长)，v4 字面量解析 v6 会返回 null，
+     * 所以两边天然分开；JSON 规则同样按目标解析。
+     */
+    private fun effectiveUserCidrsV6(s: AppSettings, report: CustomRuleReport): EffectiveUserCidrsV6 {
+        val json = parseUserRulesJson(s.userRulesJson)
+        fun v6s(rules: List<JsonUserRule>, action: String, source: String): List<Pair<BigInteger, Int>> =
+            rules.filter { it.action == action && it.source == source }
+                .mapNotNull { parseV6Cidr(it.target) }
+        val jsonUserP = v6s(json, "proxy", "user")
+        val jsonUserD = v6s(json, "direct", "user")
+        val jsonSubP = v6s(json, "proxy", "subscription")
+        val jsonSubD = v6s(json, "direct", "subscription")
+        // ruleText 行算 user 来源；与 JSON 冲突时以 JSON 为准。
+        val textP = report.proxy.mapNotNull { (a, l) -> parseV6Cidr("$a/$l") }
+        val textD = report.direct.mapNotNull { (a, l) -> parseV6Cidr("$a/$l") }
+        val userP = canonicalizeCidrsV6(jsonUserP + subtractCidrsV6(textP, jsonUserD))
+        val userD = canonicalizeCidrsV6(jsonUserD + subtractCidrsV6(textD, jsonUserP))
+        val subP = canonicalizeCidrsV6(jsonSubP)
+        val subD = canonicalizeCidrsV6(jsonSubD)
+        return when (s.effectiveUserRuleMode) {
+            "user-only" -> EffectiveUserCidrsV6(userP, userD)
+            "subscription" -> EffectiveUserCidrsV6(
+                proxy = canonicalizeCidrsV6(subP + subtractCidrsV6(userP, subD)),
+                direct = canonicalizeCidrsV6(subD + subtractCidrsV6(userD, subP)),
+            )
+            else -> EffectiveUserCidrsV6( // "user-first"（默认也是这档）
+                proxy = canonicalizeCidrsV6(userP + subtractCidrsV6(subP, userD)),
+                direct = canonicalizeCidrsV6(userD + subtractCidrsV6(subD, userP)),
+            )
+        }
+    }
+
+    /**
+     * IPv6 路由策略（0.2.118 起，与 [applyRoutePolicy] 的 v4 版并列）。
+     *
+     *   global     → ::/0（全部进隧道），减去用户 direct 的 v6 段；
+     *   bypass-cn  → ::/0 减去大陆 v6 网段（CN 直连），与 v4 同公式；
+     *   blacklist  → 只加规则里写 proxy 的 v6 网段（其余直连）。
+     *
+     * [withV6] 为 false（MTU < 1280 的变体）时什么都不做；s.ipv6 关着时
+     * 只写一行日志，不抓 ::/0（v6 流量直连，行为与旧版一致）。
+     * 订阅模式下 ::/0 全抓进 tun，由 mihomo 内核执行分流（与 v4 一致）。
+     */
+    private fun applyV6RoutePolicy(b: Builder, s: AppSettings, withV6: Boolean) {
+        if (!withV6) return
+        if (!s.ipv6) {
+            EngineBridge.note("[vpn] IPv6 未开启：不抓 ::/0（v6 流量直连；双栈应用在绕过大陆下可能撞墙）")
+            return
+        }
+        val tunV6 = tunIPv6Address()
+        EngineBridge.note("[vpn] IPv6 已开启：tun v6 地址 $tunV6")
+        vpnStep("addAddress($tunV6)") { b.addAddress(tunV6, 128) }
+        if (s.isSubscription) {
+            vpnStep("addRoute(::/0)") { b.addRoute("::", 0) }
+            EngineBridge.note("[vpn] 分流=${s.rulePolicy} v6：由订阅内核统一按域名与网段执行")
+            return
+        }
+        val report = parseCustomRules(s.ruleText)
+        val userV6 = effectiveUserCidrsV6(s, report)
+        when (s.rulePolicy) {
+            "bypass-cn" -> {
+                val cn = loadCNRoutesV6(filesDir)
+                val excl = bypassExclusionsV6(cn, userV6.proxy, userV6.direct)
+                if (cn.isEmpty()) {
+                    // v6 表还没下载：本次按全局处理（连上后会自动拉取），但用户
+                    // direct 段仍排除 —— 排除集公式在 v6 表为空时退化成 direct 段。
+                    vpnStep("addRoute(::/0)") { b.addRoute("::", 0) }
+                    if (excl.excluded.isEmpty()) {
+                        EngineBridge.note(
+                            "[vpn] 分流=绕过大陆 v6：大陆 IPv6 路由表还没下载，本次按全局处理（连上后会自动拉取）"
+                        )
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        var excluded = 0
+                        for ((net, len) in excl.excluded) {
+                            runCatching {
+                                b.excludeRoute(IpPrefix(InetAddress.getByAddress(bigIntToIPv6Bytes(net)), len))
+                            }.onSuccess { excluded++ }
+                        }
+                        EngineBridge.note(
+                            "[vpn] 分流=绕过大陆 v6：大陆 IPv6 路由表还没下载，本次按全局处理" +
+                                "（连上后会自动拉取）；用户 direct 段仍排除 $excluded 条"
+                        )
+                    } else {
+                        val gaps = complementV6(excl.excluded)
+                        for ((net, len) in gaps) b.addRoute(bigIntToIPv6String(net), len)
+                        EngineBridge.note(
+                            "[vpn] 分流=绕过大陆 v6：大陆 IPv6 路由表还没下载，${gaps.size} 条补集路由" +
+                                "（API<33 无 excludeRoute；用户 direct 段已并入）"
+                        )
+                    }
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    vpnStep("addRoute(::/0)") { b.addRoute("::", 0) }
+                    var excluded = 0
+                    for ((net, len) in excl.excluded) {
+                        runCatching {
+                            b.excludeRoute(IpPrefix(InetAddress.getByAddress(bigIntToIPv6Bytes(net)), len))
+                        }.onSuccess { excluded++ }
+                    }
+                    EngineBridge.note(
+                        "[vpn] 分流=绕过大陆 v6：全局 + 排除 ${excl.excluded.size} 个网段" +
+                            "（大陆 ${excl.cnCount} 条，被用户 proxy 段碰到 ${excl.cutCount} 条，" +
+                            "用户 direct 追加 ${excl.directCount} 条；实际排除 $excluded 条）"
+                    )
+                } else {
+                    // API 24–32 没有 excludeRoute，只能加「CN 之外」的补集前缀。
+                    val gaps = complementV6(excl.excluded)
+                    for ((net, len) in gaps) b.addRoute(bigIntToIPv6String(net), len)
+                    EngineBridge.note(
+                        "[vpn] 分流=绕过大陆 v6：${gaps.size} 条补集路由（API<33 无 excludeRoute；" +
+                            "大陆 ${excl.cnCount} 条，被用户 proxy 段碰到 ${excl.cutCount} 条，" +
+                            "用户 direct 追加 ${excl.directCount} 条）"
+                    )
+                }
+            }
+            "blacklist" -> {
+                val proxied = userV6.proxy
+                if (proxied.isEmpty()) {
+                    EngineBridge.note("[vpn] 分流=黑名单 v6：规则里没有 proxy 的 v6 网段，本次不抓 v6 流量")
+                } else {
+                    for ((net, len) in proxied) b.addRoute(bigIntToIPv6String(net), len)
+                    EngineBridge.note("[vpn] 分流=黑名单 v6：只抓 ${proxied.size} 个网段")
+                }
+            }
+            else -> {
+                // 全局：默认全走隧道，但规则里写 direct 的 v6 网段要挖掉。
+                val direct = userV6.direct
+                if (direct.isEmpty()) {
+                    vpnStep("addRoute(::/0)") { b.addRoute("::", 0) }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    vpnStep("addRoute(::/0)") { b.addRoute("::", 0) }
+                    var excluded = 0
+                    for ((net, len) in direct) {
+                        runCatching {
+                            b.excludeRoute(IpPrefix(InetAddress.getByAddress(bigIntToIPv6Bytes(net)), len))
+                        }.onSuccess { excluded++ }
+                    }
+                    EngineBridge.note("[vpn] 分流=全局 v6：排除 $excluded 条 direct 网段")
+                } else {
+                    // API 24–32 没有 excludeRoute：改成「::/0 减去 direct」的补集。
+                    val gaps = complementV6(direct)
+                    for ((net, len) in gaps) b.addRoute(bigIntToIPv6String(net), len)
+                    EngineBridge.note(
+                        "[vpn] 分流=全局 v6：挖掉 ${direct.size} 条 direct 网段，${gaps.size} 条补集路由"
+                    )
+                }
+            }
+        }
+    }
+
+    /** 前缀长度对应的掩码（len=0 → 0；Kotlin 的 shl 32 会绕回 0 位，必须单拎出来）。 */
+    private fun maskInt(len: Int): Int = if (len == 0) 0 else (-1 shl (32 - len))
+
+    /** (net,len) → 闭区间 [start,end]；网络号先掩码，主机位不影响区间。 */
+    private fun cidrToRange(net: Int, len: Int): Pair<Long, Long> {
+        val masked = net and maskInt(len)
+        val start = masked.toLong() and 0xFFFFFFFFL
+        val size = if (len == 0) 0x100000000L else 1L shl (32 - len)
+        return start to (start + size - 1)
+    }
+
+    /** 合并重叠/相邻区间（输入须按起点排好序）。与 complementV4 共用。 */
+    private fun mergeRanges(sorted: List<Pair<Long, Long>>): List<Pair<Long, Long>> {
+        val merged = mutableListOf<Pair<Long, Long>>()
+        for (r in sorted) {
+            val last = merged.lastOrNull()
+            if (last != null && r.first <= last.second + 1) {
+                if (r.second > last.second) merged[merged.size - 1] = last.first to r.second
+            } else {
+                merged.add(r)
+            }
+        }
+        return merged
+    }
+
+    /** CIDR 列表 → 合并后的最简 CIDR 列表（去重、去包含、合并相邻）。 */
+    private fun canonicalizeCidrs(list: List<Pair<Int, Int>>): List<Pair<Int, Int>> {
+        if (list.isEmpty()) return emptyList()
+        val merged = mergeRanges(list.map { (n, l) -> cidrToRange(n, l) }.sortedBy { it.first })
+        return merged.flatMap { (a, b) -> rangeToCidrs(a, b) }
+    }
+
+    /** 两个 CIDR 是否有重叠（一个包含另一个，或相等）。 */
+    private fun cidrsOverlap(a: Pair<Int, Int>, b: Pair<Int, Int>): Boolean {
+        val minLen = minOf(a.second, b.second)
+        val mask = maskInt(minLen)
+        return (a.first and mask) == (b.first and mask)
+    }
+
+    /**
+     * 从 base 里挖掉 cut 里的每一段（CIDR 之间要么包含要么不交，逐段处理即可）。
+     * cut 里的段完全包含 base 里的段时整段挖掉；base 包含 cut 时只挖掉那一块，
+     * 剩下的兄弟段保留。
+     */
+    private fun subtractCidrs(
+        base: List<Pair<Int, Int>>,
+        cut: List<Pair<Int, Int>>,
+    ): List<Pair<Int, Int>> {
+        var out = base
+        for ((qNet0, qLen) in cut) {
+            val qNet = qNet0 and maskInt(qLen)
+            val next = mutableListOf<Pair<Int, Int>>()
+            for ((pNet0, pLen) in out) {
+                val pNet = pNet0 and maskInt(pLen)
+                when {
+                    // Q 包含 P（含相等）：整段挖掉。
+                    qLen <= pLen && (pNet and maskInt(qLen)) == qNet -> Unit
+                    // P 包含 Q：只挖掉 Q 那一块，剩下的兄弟段保留。
+                    pLen < qLen && (qNet and maskInt(pLen)) == pNet -> {
+                        for (d in pLen until qLen) {
+                            val bit = 1 shl (31 - d)
+                            val sib = (qNet and maskInt(d + 1)) xor bit
+                            next.add(sib to d + 1)
+                        }
+                    }
+                    // 不交：保留。
+                    else -> next.add(pNet to pLen)
+                }
+            }
+            out = next
+        }
+        return out
+    }
+
     /** 读引擎落盘的大陆路由表（filesDir/engine/cn-cidrs.txt），返回 (网络号, 前缀长)。 */
     private fun loadCNRoutes(): List<Pair<Int, Int>> {
         val f = File(File(filesDir, "engine"), "cn-cidrs.txt")
@@ -2105,77 +2563,19 @@ class WarpVpnService : VpnService() {
                 val net = ipToInt(t.substring(0, slash)) ?: return@mapNotNull null
                 val len = t.substring(slash + 1).toIntOrNull() ?: return@mapNotNull null
                 if (len !in 0..32) return@mapNotNull null
-                net to len
+                // 掩掉主机位：文件正常由 Go 的 parseCIDRLines 写（已掩码去重），
+                // 这里是兜底 —— 带主机位的行否则会在 excludeRoute 里被系统拒绝。
+                (net and maskInt(len)) to len
             }
         }.getOrDefault(emptyList())
     }
 
-    /** 规则文本里 `proxy,1.2.3.0/24` 那些网段 —— 黑名单模式要抓的就是它们。 */
-    private fun parseProxyCIDRs(text: String): List<Pair<String, Int>> = parseCIDRRules(text, "proxy")
-
-    /** 规则文本里 `direct,1.2.3.0/24` 那些网段 —— 全局模式要把它们从隧道里挖掉。 */
-    private fun parseDirectCIDRs(text: String): List<Pair<String, Int>> = parseCIDRRules(text, "direct")
-
-    private fun parseCIDRRules(text: String, action: String): List<Pair<String, Int>> = text.lineSequence()
-        .map { it.substringBefore('#').trim() }
-        .mapNotNull { line ->
-            val parts = line.split(',', limit = 2)
-            if (parts.size != 2 || !parts[0].trim().equals(action, ignoreCase = true)) {
-                return@mapNotNull null
-            }
-            val target = parts[1].trim()
-            val slash = target.indexOf('/')
-            if (slash < 0) {
-                if (ipToInt(target) == null) return@mapNotNull null
-                target to 32
-            } else {
-                if (slash == 0) return@mapNotNull null
-                val len = target.substring(slash + 1).toIntOrNull() ?: return@mapNotNull null
-                if (len !in 0..32 || ipToInt(target.substring(0, slash)) == null) return@mapNotNull null
-                target.substring(0, slash) to len
-            }
-        }.toList()
-
-    private fun ipToInt(s: String): Int? {
-        val parts = s.trim().split('.')
-        if (parts.size != 4) return null
-        var v = 0
-        for (p in parts) {
-            val n = p.toIntOrNull() ?: return null
-            if (n !in 0..255) return null
-            v = (v shl 8) or n
-        }
-        return v
-    }
-
-    private fun intToBytes(v: Int) = byteArrayOf(
-        ((v ushr 24) and 0xFF).toByte(),
-        ((v ushr 16) and 0xFF).toByte(),
-        ((v ushr 8) and 0xFF).toByte(),
-        (v and 0xFF).toByte(),
-    )
-
-    private fun intToIp(v: Int): String =
-        "${(v ushr 24) and 0xFF}.${(v ushr 16) and 0xFF}.${(v ushr 8) and 0xFF}.${v and 0xFF}"
-
     /** CN 段之外的部分，拆成最少的 CIDR 前缀（API &lt; 33 没有 excludeRoute 时用）。 */
     private fun complementV4(cn: List<Pair<Int, Int>>): List<Pair<Int, Int>> {
-        val ranges = cn.map { (net, len) ->
-            val start = net.toLong() and 0xFFFFFFFFL
-            val size = if (len == 0) 0x100000000L else 1L shl (32 - len)
-            start to (start + size - 1)
-        }.sortedBy { it.first }
-
         // 先合并重叠/相邻区间：数据源里常有互相包含的段。
-        val merged = mutableListOf<Pair<Long, Long>>()
-        for (r in ranges) {
-            val last = merged.lastOrNull()
-            if (last != null && r.first <= last.second + 1) {
-                if (r.second > last.second) merged[merged.size - 1] = last.first to r.second
-            } else {
-                merged.add(r)
-            }
-        }
+        // （反编译产物里这段合并少了 else 分支、会重复追加；复刻源码里 else 一直都在，
+        //  这里只是把它抽成 mergeRanges 与 canonicalizeCidrs 共用，行为不变。）
+        val merged = mergeRanges(cn.map { (net, len) -> cidrToRange(net, len) }.sortedBy { it.first })
 
         val out = mutableListOf<Pair<Int, Int>>()
         var cursor = 0L
@@ -2210,6 +2610,48 @@ class WarpVpnService : VpnService() {
         return out
     }
 
+    /** DNS 分流只在绕过大陆 + 系统 VPN 模式下启用（订阅/仅代理各有自己的 DNS 路径）。 */
+    private fun shouldSplitDns(s: AppSettings): Boolean =
+        s.rulePolicy == "bypass-cn" && !s.isProxyMode && !s.isSubscription &&
+            !(s.dnsOff && !s.dnsGuard)
+
+    /**
+     * 给 DNS 分流器用的「地址是否在大陆表里」判定（0.2.118 起）。
+     * v4/v6 表各读一次、合并成区间后二分查；每轮连接重建，表更新后下次连接生效。
+     */
+    private fun buildCNMembership(): (InetAddress) -> Boolean {
+        val v4Ranges = mergeRanges(loadCNRoutes().map { (n, l) -> cidrToRange(n, l) }.sortedBy { it.first })
+        val v6Ranges = v6Ranges(loadCNRoutesV6(filesDir))
+        fun containsV4(u: Long): Boolean {
+            var lo = 0
+            var hi = v4Ranges.size - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val r = v4Ranges[mid]
+                when {
+                    u < r.first -> hi = mid - 1
+                    u > r.second -> lo = mid + 1
+                    else -> return true
+                }
+            }
+            return false
+        }
+        return { addr ->
+            val bytes = addr.address
+            if (bytes.size == 4) {
+                val u = (((bytes[0].toInt() and 0xFF) shl 24) or
+                    ((bytes[1].toInt() and 0xFF) shl 16) or
+                    ((bytes[2].toInt() and 0xFF) shl 8) or
+                    (bytes[3].toInt() and 0xFF)).toLong() and 0xFFFFFFFFL
+                containsV4(u)
+            } else if (bytes.size == 16) {
+                v6Contains(v6Ranges, ipv6ToBigInt(addr))
+            } else {
+                false
+            }
+        }
+    }
+
     /**
      * DNS 防泄漏：决定这次下发哪些解析器，并把它们钉进隧道。
      *
@@ -2231,6 +2673,18 @@ class WarpVpnService : VpnService() {
         if (s.dnsOff && !s.dnsGuard) {
             EngineBridge.note("[dns] 未下发 DNS（用户关闭，且防泄漏也关着）")
             return emptyList()
+        }
+
+        // DNS 分流（0.2.118）：分流器在跑时系统 DNS 只下发本地 127.0.0.1，
+        // 由分流器按域名决定直连/隧道；不再给公共解析器加主机路由（分流器的
+        // 上游 socket 自己决定走不走 tun：直连的 protect、隧道的进 tun）。
+        val splitter = dnsSplitter
+        if (splitter != null && splitter.isRunning) {
+            if (runCatching { b.addDnsServer("127.0.0.1") }.isSuccess) {
+                EngineBridge.note("[dns] 分流：系统 DNS 指向本地 127.0.0.1（国内域名直连解析，国外域名隧道解析）")
+                return listOf("127.0.0.1")
+            }
+            EngineBridge.note("[dns] 分流器已启动但下发 127.0.0.1 失败，回退到公共解析器")
         }
 
         // 0.2.67 实测修复：以前开了防泄漏、节点又 push 了私有解析器（如
@@ -2383,6 +2837,44 @@ class WarpVpnService : VpnService() {
     }
 
     private fun applySplit(b: Builder, s: AppSettings) {
+        // appRulesJson（逐应用 proxy/direct，界面 AppSplitScreen 写）优先于旧的
+        // splitMode/splitApps 列表：JSON 非空时只按 JSON 走，旧列表本次不生效
+        // （旧列表仍保存在设置里，JSON 清空后自动恢复旧行为）。
+        //
+        // Android 的语义（注意不对称，两种调用不能混用）：
+        //  - direct 应用 → addDisallowedApplication：全局/绕过大陆下生效
+        //    （黑名单下应用默认不在隧道里，direct 项无需调用）；
+        //  - proxy 应用 → addAllowedApplication：只有黑名单模式能这样表达
+        //    （全局/绕过大陆下应用默认已进隧道，proxy 项无需调用）。
+        // 所以每种模式下实际只会用到其中一种调用，不会触发混用异常。
+        val appRules = parseAppRulesJson(s.appRulesJson)
+        if (appRules.isNotEmpty()) {
+            var applied = 0
+            var skipped = 0
+            for ((pkg, action) in appRules) {
+                if (pkg == packageName) continue
+                val ok = when {
+                    action == "direct" && s.rulePolicy != "blacklist" ->
+                        runCatching { b.addDisallowedApplication(pkg) }.isSuccess
+                    action == "proxy" && s.rulePolicy == "blacklist" ->
+                        runCatching { b.addAllowedApplication(pkg) }.isSuccess
+                    else -> {
+                        skipped++
+                        false
+                    }
+                }
+                if (ok) applied++
+            }
+            if (applied == 0 && skipped == 0) {
+                EngineBridge.note("[vpn] 分应用规则里没有一个有效的包名，本次按全局模式处理")
+            } else {
+                EngineBridge.note(
+                    "[vpn] 分应用已生效：$applied 个应用（逐应用规则；" +
+                        "另有 $skipped 个已在目标侧，无需调用；旧分流列表本次不生效）"
+                )
+            }
+            return
+        }
 
         val apps = s.splitAppList().filter { it != packageName }
         if (s.splitMode == "off" || apps.isEmpty()) return
@@ -2540,6 +3032,9 @@ class WarpVpnService : VpnService() {
         invalidateConnect()
         watchdog?.cancel()
         watchdog = null
+        // DNS 分流器先停：不断开它，系统 DNS 还指着 127.0.0.1 就没人响应。
+        dnsSplitter?.stop()
+        dnsSplitter = null
         EngineBridge.peek()?.let { engine ->
             engine.disconnect()
             engine.setVPNState(false)
@@ -2635,5 +3130,300 @@ class WarpVpnService : VpnService() {
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 顶层工具（本文件内共用；EngineBridge 也直接调用）
+// ---------------------------------------------------------------------------
+
+/** "1.2.3.4" → 32 位整数；非法返回 null。 */
+fun ipToInt(s: String): Int? {
+    val parts = s.trim().split('.')
+    if (parts.size != 4) return null
+    var v = 0
+    for (p in parts) {
+        val n = p.toIntOrNull() ?: return null
+        if (n !in 0..255) return null
+        v = (v shl 8) or n
+    }
+    return v
+}
+
+fun intToBytes(v: Int) = byteArrayOf(
+    ((v ushr 24) and 0xFF).toByte(),
+    ((v ushr 16) and 0xFF).toByte(),
+    ((v ushr 8) and 0xFF).toByte(),
+    (v and 0xFF).toByte(),
+)
+
+fun intToIp(v: Int): String =
+    "${(v ushr 24) and 0xFF}.${(v ushr 16) and 0xFF}.${(v ushr 8) and 0xFF}.${v and 0xFF}"
+
+/** "1.2.3.0/24" 或 "1.2.3.4" → (网络号, 前缀长)；非法返回 null。 */
+fun ipCidrToPair(target: String): Pair<Int, Int>? {
+    val t = target.trim()
+    val slash = t.indexOf('/')
+    return if (slash < 0) {
+        ipToInt(t)?.let { it to 32 }
+    } else {
+        if (slash == 0) return null
+        val len = t.substring(slash + 1).toIntOrNull() ?: return null
+        if (len !in 0..32) return null
+        ipToInt(t.substring(0, slash))?.let { it to len }
+    }
+}
+
+/** 自定义规则里被丢弃的一行（供界面逐行显示，见 EngineBridge.ruleLineReport）。 */
+data class DroppedRuleLine(val lineNo: Int, val raw: String, val reason: String)
+
+/** ruleText 里解析后的一行（空行/注释不计入）。 */
+data class ParsedRuleLine(
+    val lineNo: Int,
+    val raw: String,
+    val action: String?,
+    val target: String?,
+    val cidr: Pair<String, Int>?,
+    val dropReason: String?,
+    val isDomain: Boolean,
+)
+
+/**
+ * 扁平 ruleText 的解析结果：能进 TUN 路由的 IP/CIDR 行（proxy/direct），
+ * 被丢弃的行与原因，以及逐行的完整解析（供 analyzeRuleText 用）。
+ * 域名行永远进 dropped（TUN 层只看到 IP）。
+ */
+data class CustomRuleReport(
+    val proxy: List<Pair<String, Int>>,
+    val direct: List<Pair<String, Int>>,
+    val dropped: List<DroppedRuleLine>,
+    val lines: List<ParsedRuleLine>,
+)
+
+/**
+ * 解析扁平 ruleText（一行一条 `动作,目标`），只做一件事：分出能用的 IP/CIDR 行
+ * 与被丢弃的行。域名行不要再静默丢弃 —— 丢弃原因写在这里，界面直接显示。
+ * （调用方按策略取用：全局只取 direct、黑名单只取 proxy、绕过大陆两边都取。）
+ */
+fun parseCustomRules(text: String): CustomRuleReport {
+    val proxy = mutableListOf<Pair<String, Int>>()
+    val direct = mutableListOf<Pair<String, Int>>()
+    val dropped = mutableListOf<DroppedRuleLine>()
+    val lines = mutableListOf<ParsedRuleLine>()
+    text.lines().forEachIndexed { idx, rawLine ->
+        val lineNo = idx + 1
+        val line = rawLine.substringBefore('#').trim()
+        if (line.isEmpty()) return@forEachIndexed
+        val parts = line.split(',', limit = 2)
+        if (parts.size != 2) {
+            val reason = "格式不对：应为「动作,目标」，如 direct,example.com"
+            dropped.add(DroppedRuleLine(lineNo, rawLine, reason))
+            lines.add(ParsedRuleLine(lineNo, rawLine, null, null, null, reason, false))
+            return@forEachIndexed
+        }
+        val action = parts[0].trim()
+        if (!action.equals("proxy", ignoreCase = true) && !action.equals("direct", ignoreCase = true)) {
+            val reason = "动作不是 proxy/direct"
+            dropped.add(DroppedRuleLine(lineNo, rawLine, reason))
+            lines.add(ParsedRuleLine(lineNo, rawLine, action, parts[1].trim(), null, reason, false))
+            return@forEachIndexed
+        }
+        val target = parts[1].trim()
+        if (target.isEmpty()) {
+            val reason = "目标为空"
+            dropped.add(DroppedRuleLine(lineNo, rawLine, reason))
+            lines.add(ParsedRuleLine(lineNo, rawLine, action, target, null, reason, false))
+            return@forEachIndexed
+        }
+        val parsedV4 = ipCidrToPair(target)
+        val cidrPair: Pair<String, Int>? = if (parsedV4 != null) {
+            intToIp(parsedV4.first) to parsedV4.second
+        } else {
+            // v4 不合法再试 v6（0.2.118 起）：v6 字面量进同一份 proxy/direct，
+            // TUN 层 v4/v6 两边各取自己能解析的。
+            normalizeV6Cidr(target)
+        }
+        if (cidrPair == null) {
+            // 不是合法 IP/CIDR：域名行与格式错误都落在这里；域名是主要情况。
+            val isDomain = looksLikeDomain(target)
+            val reason = if (isDomain) {
+                "域名在 VPN 模式下无法分流（系统 VPN 只看到 IP）；请改用 IP/CIDR，或切到「仅代理」/订阅模式"
+            } else {
+                "不是合法的 IPv4/IPv6 地址或 CIDR"
+            }
+            dropped.add(DroppedRuleLine(lineNo, rawLine, reason))
+            lines.add(ParsedRuleLine(lineNo, rawLine, action, target, null, reason, isDomain))
+            return@forEachIndexed
+        }
+        if (action.equals("proxy", ignoreCase = true)) proxy.add(cidrPair) else direct.add(cidrPair)
+        lines.add(ParsedRuleLine(lineNo, rawLine, action, target, cidrPair, null, false))
+    }
+    return CustomRuleReport(proxy, direct, dropped, lines)
+}
+
+private fun looksLikeDomain(target: String): Boolean {
+    val host = target.substringBefore('/')
+    return host.contains('.') && host.any { it.isLetter() }
+}
+
+/** userRulesJson 里的一条规则（只取路由需要的字段）。 */
+data class JsonUserRule(
+    val action: String,
+    val target: String,
+    val source: String, // "user" | "subscription"（未知值一律按 "user" 算）
+    val type: String,
+)
+
+/** 解析 userRulesJson；非法 JSON / 非法元素一律跳过（不抛错）。 */
+fun parseUserRulesJson(json: String): List<JsonUserRule> {
+    if (json.isBlank()) return emptyList()
+    return runCatching {
+        val arr = JSONArray(json)
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val target = o.optString("target").trim().ifBlank { return@mapNotNull null }
+            val action = o.optString("action").trim().lowercase().ifBlank { "proxy" }
+            val rawSource = o.optString("source").ifBlank { "user" }
+            JsonUserRule(
+                action = action,
+                target = target,
+                source = if (rawSource == "subscription") "subscription" else "user",
+                type = o.optString("type"),
+            )
+        }
+    }.getOrDefault(emptyList())
+}
+
+/** 解析 appRulesJson → (包名, 动作)；动作只认 proxy/direct，其余元素跳过。 */
+fun parseAppRulesJson(json: String): List<Pair<String, String>> {
+    if (json.isBlank()) return emptyList()
+    return runCatching {
+        val arr = JSONArray(json)
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val pkg = o.optString("pkg").ifBlank { return@mapNotNull null }
+            val action = o.optString("action")
+            if (action != "proxy" && action != "direct") return@mapNotNull null
+            pkg to action
+        }
+    }.getOrDefault(emptyList())
+}
+
+/**
+ * 传给引擎的规则文本（按 userRuleMode 排好序/过滤好）。
+ *
+ * Go 侧的规则是「先匹配到的为准」（mihomo buildClashRules 与 SOCKS RuleSet
+ * 都是按文本顺序逐条匹配），所以顺序就是优先级：
+ *  - "user-first"：user 来源的行在前，subscription 来源的行在后；
+ *  - "subscription"：subscription 来源的行在前，user 来源的行在后；
+ *  - "user-only"：只留 user 来源的行，subscription 来源的行去掉。
+ * 行的归属按 (动作,目标) 与 userRulesJson 里的规则比对；比对不上的行
+ * （手写文本、旧版残留）一律算 user 来源。注释/空行不进引擎文本
+ * （设置里的 ruleText 原文不动，只影响传给引擎的这一份）。
+ */
+fun effectiveEngineRuleText(s: AppSettings, ruleText: String): String {
+    val json = parseUserRulesJson(s.userRulesJson)
+    if (json.isEmpty()) return ruleText
+    val subKeys = json.filter { it.source == "subscription" }
+        .map { "${it.action.trim().lowercase()}|${it.target.trim().lowercase()}" }.toSet()
+    if (subKeys.isEmpty() && s.effectiveUserRuleMode != "user-only") return ruleText
+    val subLines = mutableListOf<String>()
+    val userLines = mutableListOf<String>()
+    val otherLines = mutableListOf<String>()
+    for (raw in ruleText.lines()) {
+        val line = raw.substringBefore('#').trim()
+        if (line.isEmpty()) continue
+        val parts = line.split(',', limit = 2)
+        if (parts.size != 2) {
+            otherLines.add(raw)
+            continue
+        }
+        val key = "${parts[0].trim().lowercase()}|${parts[1].trim().lowercase()}"
+        if (key in subKeys) subLines.add(raw) else userLines.add(raw)
+    }
+    val ordered = when (s.effectiveUserRuleMode) {
+        "user-only" -> userLines + otherLines
+        "subscription" -> subLines + userLines + otherLines
+        else -> userLines + subLines + otherLines // "user-first"
+    }
+    return ordered.joinToString("\n")
+}
+
+/** 引擎口径的规则行状态（与 ui/Rules.kt 的 RuleLineStatus 同构）。 */
+enum class RuleLineStatus { OK, DROPPED, PENDING }
+
+/** 引擎口径的规则行报告（与 ui/Rules.kt 的 RuleLineReport 同构）。 */
+data class RuleLineReport(
+    val lineNo: Int,
+    val raw: String,
+    val status: RuleLineStatus,
+    val reason: String,
+)
+
+/**
+ * 引擎口径的逐行报告（与 ui/Rules.kt 的 analyzeRuleLines 同构，供界面直接用
+ * EngineBridge.ruleLineReport 替换本地分析；见 FIX_NOTES.md）。
+ *
+ * 状态只有 OK / DROPPED：bypass-cn 的 IP 行在路由修复后已是 OK，不再有
+ * PENDING（PENDING 保留在枚举里作历史兼容，引擎不再返回它）。
+ * 域名行在订阅/仅代理模式下是 OK（引擎面按域名匹配），在 VPN 模式下是 DROPPED。
+ */
+fun analyzeRuleText(
+    policy: String,
+    ruleText: String,
+    isProxyMode: Boolean,
+    isSubscription: Boolean,
+    userRuleMode: String,
+    userRulesJson: String,
+): List<RuleLineReport> {
+    val mode = when (userRuleMode) {
+        "user-first", "user-only" -> userRuleMode
+        else -> "subscription"
+    }
+    // user-only 下，订阅来源的行会被引擎文本过滤掉（见 effectiveEngineRuleText）。
+    val subKeys = if (mode == "user-only") {
+        parseUserRulesJson(userRulesJson)
+            .filter { it.source == "subscription" }
+            .map { "${it.action.trim().lowercase()}|${it.target.trim().lowercase()}" }.toSet()
+    } else emptySet()
+    val report = parseCustomRules(ruleText)
+    return report.lines.map { line ->
+        val raw = line.raw
+        val no = line.lineNo
+        // 域名行：TUN 层丢弃，但订阅/仅代理模式在引擎面（mihomo/SOCKS）可执行。
+        if (line.isDomain) {
+            if (isProxyMode || isSubscription) {
+                RuleLineReport(no, raw, RuleLineStatus.OK, "订阅/代理模式可执行（按域名匹配）")
+            } else if (policy == "bypass-cn") {
+                RuleLineReport(no, raw, RuleLineStatus.DROPPED, "绕过大陆只看 IP 网段：域名行在 TUN 层不会生效，改用 IP/CIDR 或切全局")
+            } else {
+                RuleLineReport(no, raw, RuleLineStatus.DROPPED, "VPN 模式看不到域名：只有 IP/CIDR 能生效，订阅/仅代理模式才认域名")
+            }
+        } else if (line.dropReason != null) {
+            RuleLineReport(no, raw, RuleLineStatus.DROPPED, line.dropReason)
+        } else {
+            val key = "${line.action.orEmpty().lowercase()}|${line.target.orEmpty().lowercase()}"
+            if (key in subKeys) {
+                RuleLineReport(no, raw, RuleLineStatus.DROPPED, "仅我的规则模式：订阅来源的规则已被忽略")
+            } else if (isSubscription) {
+                RuleLineReport(no, raw, RuleLineStatus.OK, "订阅模式执行（由订阅内核按规则匹配）")
+            } else when (policy) {
+                "bypass-cn" -> if (line.action.equals("proxy", ignoreCase = true)) {
+                    RuleLineReport(no, raw, RuleLineStatus.OK, "绕过大陆执行：该网段强制走隧道（从大陆排除集里挖回）")
+                } else {
+                    RuleLineReport(no, raw, RuleLineStatus.OK, "绕过大陆执行：该网段直连（加入大陆排除集）")
+                }
+                "blacklist" -> if (line.action.equals("proxy", ignoreCase = true)) {
+                    RuleLineReport(no, raw, RuleLineStatus.OK, "黑名单模式执行：只抓该网段")
+                } else {
+                    RuleLineReport(no, raw, RuleLineStatus.DROPPED, "黑名单模式只抓 proxy 网段，direct 行不生效")
+                }
+                else -> if (line.action.equals("direct", ignoreCase = true)) {
+                    RuleLineReport(no, raw, RuleLineStatus.OK, "全局模式执行：从隧道挖掉该网段")
+                } else {
+                    RuleLineReport(no, raw, RuleLineStatus.DROPPED, "全局模式只执行 direct 网段，proxy 行不生效")
+                }
+            }
+        }
     }
 }

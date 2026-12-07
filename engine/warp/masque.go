@@ -1273,6 +1273,30 @@ func dialMasque(ctx context.Context, o Options) (*Session, error) {
 	var lastDialErr error
 	attempts := 0
 
+	// 出口国家回避的状态（0.2.116，与 dialWGTunnel 同一套规则，见 session.go）：
+	// blockedFallback 是第一个验证通过的回避端点（整轮无非回避出口时回退到它），
+	// lastSkippedIP 用于「同一 NAT IP 不重复试」。
+	avoidSkips := 0
+	lastSkippedIP := ""
+	blockedFallback := ""
+
+	// finish 是「验证通过之后」的公共收尾：开本地 SOCKS、补上行并行、标记成功。
+	// 回退路径也要走它，所以抽出来；行为与原来内联的一段一致。
+	finish := func(s *Session) (*Session, error) {
+		// 与 session.go 一致：fd 模式也要开本地 SOCKS（本地代理 / 局域网共享）。
+		if o.SocksListen != "" {
+			if !s.startSocksAt(ctx, o.SocksListen, o.report, o.Rules, o.SocksInternal) && o.SocksRequired {
+				return nil, fmt.Errorf("本地 SOCKS 端口 %s 起不来，而它这次是必需的（后续流程要连它）", o.SocksListen)
+			}
+		}
+		// 上行并行：先把可用会话交给用户，其余几条在后台补齐（补失败不影响连接）。
+		if !o.NoHedge && !o.NoParallelUplink {
+			tn.growConns(s.Endpoint, 6*time.Second, o.report)
+		}
+		ok = true
+		return s, nil
+	}
+
 	// 并发拨号（竞速）：只在「没钉死端点 + 不是 Psiphon 上游」时开。
 	// 串行时一个候选要等满 3s 才有结论，20 个候选就是 60s；并发 3 个能把这段
 	// 压到约 1/3，代价是同时多占两个 UDP 端口。
@@ -1335,7 +1359,7 @@ func dialMasque(ctx context.Context, o Options) (*Session, error) {
 			o.report(fmt.Sprintf("%s 数据面不通（%s），换下一个", endpoint, why))
 			continue
 		}
-		s := &Session{tn: tn, UnderlayProto: o.Proto, Endpoint: endpoint, RTT: time.Since(start)}
+		s := &Session{tn: tn, UnderlayProto: o.Proto, Endpoint: endpoint, RTT: time.Since(start), AvoidSkips: avoidSkips}
 		s.applyMeta(body)
 		if s.ExitIP == "" && s.Country == "" {
 			o.report("警告：出口信息解析为空（/meta 被拒），但数据面已验证")
@@ -1358,18 +1382,53 @@ func dialMasque(ctx context.Context, o Options) (*Session, error) {
 			o.report(fmt.Sprintf("出口 %s (%s)", s.ExitIP, s.Country))
 		}
 		}
-		// 与 session.go 一致：fd 模式也要开本地 SOCKS（本地代理 / 局域网共享）。
-		if o.SocksListen != "" {
-			if !s.startSocksAt(ctx, o.SocksListen, o.report, o.Rules, o.SocksInternal) && o.SocksRequired {
-				return nil, fmt.Errorf("本地 SOCKS 端口 %s 起不来，而它这次是必需的（后续流程要连它）", o.SocksListen)
+		// 出口国家回避（0.2.116）：与 dialWGTunnel 同一套规则（见 session.go）。
+		// 注意：跳过时不要在这里 tn.Close() 或 dropPeer —— 当前 peer 由下一次
+		// handshakeErr / dialRace 开头的 dropPeer 清掉（两者都先 drop 再建），
+		// 这里拆会把整条 MASQUE 隧道拆掉。
+		if CountryAvoided(s.Country, o.AvoidCountries) {
+			if s.ExitIP != "" && s.ExitIP == lastSkippedIP {
+				o.report(fmt.Sprintf("出口 %s (%s) 在回避表里，但与上一个相同（同一 NAT IP），不再换端点", s.ExitIP, s.Country))
+			} else if avoidSkips < avoidMaxSkips(o) {
+				avoidSkips++
+				if s.ExitIP != "" {
+					lastSkippedIP = s.ExitIP
+				}
+				if blockedFallback == "" {
+					blockedFallback = endpoint
+				}
+				o.report(fmt.Sprintf("出口 %s (%s) 在回避表里，换下一个端点（第 %d/%d 次）…",
+					s.ExitIP, s.Country, avoidSkips, avoidMaxSkips(o)))
+				continue
+			} else {
+				o.report(fmt.Sprintf("出口 %s (%s) 在回避表里，但已试 %d 次，接受本次连接（首页会提示）",
+					s.ExitIP, s.Country, avoidSkips))
 			}
 		}
-		// 上行并行：先把可用会话交给用户，其余几条在后台补齐（补失败不影响连接）。
-		if !o.NoHedge && !o.NoParallelUplink {
-			tn.growConns(endpoint, 6*time.Second, o.report)
+		return finish(s)
+	}
+	// 整轮都没拿到非回避出口：回退到第一个验证通过的回避端点（而不是失败）。
+	if blockedFallback != "" && ctx.Err() == nil {
+		o.report(fmt.Sprintf("本轮没有非 %s 出口，回退到第一个可用端点 %s",
+			strings.Join(o.AvoidCountries, ","), blockedFallback))
+		start := time.Now()
+		if dialErr := tn.handshakeErr(ctx, blockedFallback, o.HandshakeTimeout); dialErr != nil {
+			o.report(fmt.Sprintf("%s 回退拨号失败：%v", blockedFallback, dialErr))
+		} else {
+			body, why, passed := egressProbeReasonStrict(ctx, tn, o.VerifyTimeout, o.RequireEgress)
+			if !passed {
+				o.report(fmt.Sprintf("%s 回退复测没通过（%s）", blockedFallback, why))
+			} else {
+				s := &Session{tn: tn, UnderlayProto: o.Proto, Endpoint: blockedFallback, RTT: time.Since(start), AvoidSkips: avoidSkips}
+				s.applyMeta(body)
+				if s.ExitIP == "" && s.Country == "" {
+					o.report("警告：出口信息解析为空（/meta 被拒），但数据面已验证")
+				} else {
+					o.report(fmt.Sprintf("出口 %s (%s)", s.ExitIP, s.Country))
+				}
+				return finish(s)
+			}
 		}
-		ok = true
-		return s, nil
 	}
 	if lastErr != nil {
 		return nil, fmt.Errorf("MASQUE 没有可用端点（%d 次尝试，最后一个错误：%v）", attempts, lastErr)

@@ -109,6 +109,9 @@ type Result struct {
 	// Egress is the final exit kind: "" for the base protocol itself,
 	// "psiphon" or "openvpn" when a second hop terminates the session.
 	Egress string
+	// AvoidSkips 是本次连接里因「出口国家在回避表里」而跳过的端点数
+	//（0 = 没回避或一次就命中）。界面用它说明「已试 N 个端点仍为 CN」。
+	AvoidSkips int
 }
 
 // tunnelBackend establishes and tears down the tunnel. Implemented by the
@@ -482,6 +485,23 @@ func (e *Engine) SetPsiphonConfig(clientConfigJSON, dnsServers string) {
 func (e *Engine) SetPsiphonRegion(region string) {
 	if wb := e.warpBackendOf(); wb != nil {
 		wb.SetPsiphonRegion(region)
+	}
+}
+
+// SetAvoidCountries sets the exit countries to avoid on a direct WARP
+// connect (comma-separated ISO-2 codes such as "CN"; empty means no
+// avoidance). Only affects the next connect. After an endpoint passes egress
+// verification, if its exit country (Cloudflare trace loc) is on this list
+// the dialer tries the next endpoint, up to 3 skips; if none is found it
+// accepts the connection and reports it instead of failing (see
+// docs/egress-country-options.md: the WARP egress IP comes from a shared
+// Cloudflare NAT pool and does not change with the colo, so a retry is a
+// lottery ticket, not a guarantee).
+//
+// Keep the doc comment ASCII: gomobile copies it into generated Java sources.
+func (e *Engine) SetAvoidCountries(csv string) {
+	if wb := e.warpBackendOf(); wb != nil {
+		wb.SetAvoidCountries(csv)
 	}
 }
 
@@ -2071,6 +2091,7 @@ func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) (e
 	if err := e.sess.transition(StateConnecting, func(s *Snapshot) {
 		s.Proto, s.Endpoint, s.Message = req.Proto, req.Endpoint, "连接中…"
 		s.ExitIP, s.Country, s.SinceMS = "", "", 0
+		s.ExitAvoidSkips = 0
 		// 上一次会话若是 Psiphon/OpenVPN/订阅出口，不在这里清掉的话，新会话
 		// 握手期间首页会继续显示上一轮的结论。
 		s.Egress = ""
@@ -2136,6 +2157,7 @@ func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) (e
 
 		e.sess.setExit(req.Proto, res.Endpoint, res.ExitIP, res.Country)
 		e.sess.setEgress(res.Egress)
+		e.sess.setExitAvoidSkips(res.AvoidSkips)
 		if err := e.sess.transition(StateConnected, nil); err != nil {
 			// 状态机拒绝就必须整条作废：绝不继续 startStats / 报已连接。
 			e.sess.logf("[engine] %v；本次连接结果作废", err)
@@ -2213,6 +2235,7 @@ func (e *Engine) Disconnect() (err error) {
 	err = e.sess.transition(StateIdle, func(s *Snapshot) {
 		s.Message = "未连接"
 		s.ExitIP, s.Country, s.SinceMS, s.Proto, s.Endpoint = "", "", 0, "", ""
+		s.ExitAvoidSkips = 0
 	})
 	if err != nil {
 		// Stopping -> Idle is the only legal move here; anything else means a

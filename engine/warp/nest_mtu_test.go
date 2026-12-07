@@ -18,6 +18,54 @@ import (
 	"testing"
 )
 
+// TestOuterCandidatesV4First 守外层端点的地址族顺序（0.2.116）：
+// v4 候选必须全部排在 v6 候选前面 —— v6 外层装不下嵌套封装（见 nest.go 的
+// outerCandidates）；IPv6 关闭时一个 v6 候选都不能出现。
+func TestOuterCandidatesV4First(t *testing.T) {
+	saved := pools
+	defer func() { pools = saved }()
+
+	pools = poolsV6 // 模拟 IPv6 开启时的全局状态
+	o := Options{Sample: 2, IPv6: true}
+	cands, err := outerCandidates(o)
+	if err != nil {
+		t.Fatalf("outerCandidates 失败: %v", err)
+	}
+	if len(pools) != len(poolsV6) || pools[0] != poolsV6[0] {
+		t.Fatalf("outerCandidates 没恢复全局 pools")
+	}
+	v4, v6 := 0, 0
+	seenV6 := false
+	for _, a := range cands {
+		if a.Is6() {
+			seenV6 = true
+			v6++
+		} else {
+			if seenV6 {
+				t.Fatalf("v4 候选 %s 排在 v6 候选后面：外层必须先试 v4", a)
+			}
+			v4++
+		}
+	}
+	if v4 == 0 {
+		t.Fatalf("IPv6 开启时外层候选里一个 v4 都没有（应为 14 个 /24 × %d）", o.Sample)
+	}
+	if v6 == 0 {
+		t.Fatalf("IPv6 开启时外层候选里一个 v6 都没有：v6 应作 v4 全灭时的后备")
+	}
+
+	o.IPv6 = false
+	cands, err = outerCandidates(o)
+	if err != nil {
+		t.Fatalf("outerCandidates（IPv6 关）失败: %v", err)
+	}
+	for _, a := range cands {
+		if a.Is6() {
+			t.Fatalf("IPv6 关闭时外层候选里混进 v6 地址 %s", a)
+		}
+	}
+}
+
 func TestTunnelMTUFor(t *testing.T) {
 	cases := []struct {
 		name   string

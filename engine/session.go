@@ -73,6 +73,9 @@ type Snapshot struct {
 	ExitType      string `json:"exitType"`
 	ExitColo      string `json:"exitColo"`
 	ExitInfoState string `json:"exitInfoState"` // "" | pending | ok | failed
+	// ExitAvoidSkips 是本次连接里因「出口国家在回避表里」而跳过的端点数
+	//（0 = 没回避或一次就命中）。界面用它说明「已试 N 个端点仍为 CN」。
+	ExitAvoidSkips int `json:"exitAvoidSkips"`
 }
 
 // session is the one piece of state the engine owns. It replaces the Windows
@@ -150,6 +153,16 @@ func (s *session) setExit(proto, endpoint, exitIP, country string) {
 	s.snap.Proto, s.snap.Endpoint, s.snap.ExitIP, s.snap.Country = proto, endpoint, exitIP, country
 	s.snap.SinceMS = time.Now().UnixMilli()
 	s.snap.Message = "已连接"
+	s.snap.ExitAvoidSkips = 0
+	s.mu.Unlock()
+}
+
+// setExitAvoidSkips records how many endpoints were skipped for exit-country
+// avoidance during this connect (0 = no avoidance or first hit). Called right
+// after setExit, once the backend result is in.
+func (s *session) setExitAvoidSkips(n int) {
+	s.mu.Lock()
+	s.snap.ExitAvoidSkips = n
 	s.mu.Unlock()
 }
 
@@ -219,6 +232,7 @@ func (s *session) clearExit() {
 	s.snap.ExitIP, s.snap.Country, s.snap.SinceMS = "", "", 0
 	s.snap.Message = "未连接"
 	s.snap.Egress = ""
+	s.snap.ExitAvoidSkips = 0
 	s.mu.Unlock()
 }
 

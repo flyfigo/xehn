@@ -109,7 +109,7 @@ object EngineBridge {
         // 都在里面，缺了它会报「零个可用服务器」。DNS 一并给它，让它在系统 VPN
         // 已经建立的情况下仍有可用的解析器。
         val saved = SettingsStore.load(context)
-        e.setRules(saved.rulePolicy, saved.ruleText)
+        e.setRules(saved.rulePolicy, effectiveEngineRuleText(saved, saved.ruleText))
         readAsset(context, "psiphon/client.config")?.let { cfg ->
             val dns = saved.dnsList().joinToString(",")
             e.setPsiphonConfig(cfg, dns)
@@ -221,7 +221,27 @@ object EngineBridge {
 
     /** 立即把分流规则同步到 Go 引擎（供仅代理 / 订阅模式使用）。 */
     fun syncRules(context: Context, policy: String, ruleText: String) {
-        runCatching { engineOrCreate(context).setRules(policy, ruleText) }
+        val s = SettingsStore.load(context)
+        // 传给引擎的文本按 userRuleMode 排好序/过滤好（见 WarpVpnService.kt
+        // 的 effectiveEngineRuleText）；调用方传的是刚保存的文本，设置里的
+        // userRulesJson 也已是最新，两者一致。
+        runCatching { engineOrCreate(context).setRules(policy, effectiveEngineRuleText(s, ruleText)) }
+    }
+
+    /**
+     * 应用一条刚改的规则，返回引擎实际断开的旧连接数。
+     *
+     * 现实（2026-12-07，见 FIX_NOTES.md）：VPN（fd）模式下引擎不跟踪连接，
+     * Kotlin 也没有断开其他应用已有连接的接口，所以返回 -1（未知）。
+     * UI 收到 -1 时保留本地估计（活动列表匹配数）并标注口径，不要显示成真实数。
+     * 规则本身照常推给引擎（setRules）：仅代理模式立即生效；VPN 模式 TUN 路由
+     * 在建立时已确定，新规则要重连才生效（本函数不自动重连，由界面决定）。
+     * 订阅模式：mihomo 内核有连接表，Go 侧接通断开接口后可返回真实数（待接线）。
+     */
+    fun applyUserRule(context: Context, s: AppSettings): Int {
+        syncRules(context, s.rulePolicy, s.ruleText)
+        note("[vpn] 规则已推给引擎；TUN 路由需重连才生效（本次未断开旧连接，引擎无连接表）")
+        return -1
     }
 
     /**
@@ -369,6 +389,70 @@ object EngineBridge {
         })
     }
 
+    /** 大陆路由表缓存状态（结构化，供界面提示用；展示文案见 cnRoutesText）。 */
+    data class CNRoutesInfo(
+        val count: Int,
+        val fetchedMs: Long,
+        val stale: Boolean,
+        val count6: Int = 0,
+        val fetchedMs6: Long = 0L,
+        val stale6: Boolean = true,
+    )
+
+    fun cnRoutesInfo(context: Context): CNRoutesInfo = try {
+        val o = JSONObject(engineOrCreate(context).cnRoutesInfoJSON())
+        CNRoutesInfo(
+            count = o.optInt("count", 0),
+            fetchedMs = o.optLong("fetched", 0L),
+            stale = o.optBoolean("stale", true),
+            count6 = o.optInt("count6", 0),
+            fetchedMs6 = o.optLong("fetched6", 0L),
+            stale6 = o.optBoolean("stale6", true),
+        )
+    } catch (_: Throwable) {
+        CNRoutesInfo(0, 0L, true)
+    }
+
+    /**
+     * WARP 账号注册到的 IPv6 地址（AccountJSON 的 "ipv6" 字段），没有则 null。
+     * tun 建 v6 地址时用（见 WarpVpnService.tunIPv6Address）；gomobile 把 Go 的
+     * AccountJSON() 绑成 accountJSON()，与 cnRoutesInfoJSON() 同一类接口。
+     * 构建代理须验证 accountJSON() 确实在 Engine_ 绑定上存在。
+     */
+    fun accountIPv6(): String? {
+        return try {
+        val raw = peek()?.accountJSON() ?: return null
+        val v6 = JSONObject(raw).optString("ipv6", "").substringBefore('/').trim()
+        if (v6.isBlank()) return null
+        // 必须是合法的 IPv6 字面量，否则当作没有（避免把脏数据配上 tun）。
+        val addr = java.net.InetAddress.getByName(v6)
+        if (addr is java.net.Inet6Address) v6 else null
+    } catch (_: Throwable) {
+        null
+    }
+    }
+
+    /**
+     * 引擎口径的逐行规则报告（替换 ui/Rules.kt 的本地 analyzeRuleLines）。
+     * 与 ui 的 RuleLineReport 同构 {lineNo, raw, status, reason}，
+     * status 只有 OK / DROPPED（PENDING 保留在枚举里作历史兼容，引擎不再返回）。
+     * 界面映射示例：
+     *   EngineBridge.ruleLineReport(ctx, policy, text).map {
+     *       ui.RuleLineReport(it.lineNo, it.raw, ui.RuleLineStatus.valueOf(it.status.name), it.reason)
+     *   }
+     */
+    fun ruleLineReport(context: Context, policy: String, ruleText: String): List<RuleLineReport> {
+        val s = SettingsStore.load(context)
+        return analyzeRuleText(
+            policy = policy,
+            ruleText = ruleText,
+            isProxyMode = s.isProxyMode,
+            isSubscription = s.isSubscription,
+            userRuleMode = s.userRuleMode,
+            userRulesJson = s.userRulesJson,
+        )
+    }
+
     /**
      * 大陆路由表缓存状态，一句给设置页看的话。
      *
@@ -378,6 +462,7 @@ object EngineBridge {
     fun cnRoutesText(context: Context): String = try {
         val o = JSONObject(engineOrCreate(context).cnRoutesInfoJSON())
         val n = o.optInt("count", 0)
+        val n6 = o.optInt("count6", 0)
         if (n <= 0) {
             "未下载（连上后自动拉取）"
         } else {
@@ -389,7 +474,8 @@ object EngineBridge {
                 "未知时间"
             }
             val stale = if (o.optBoolean("stale", true)) "已过期" else "较新"
-            "$n 条 · $stale · $when_"
+            val v6part = if (n6 > 0) " · v6 $n6 条" else " · v6 未下载"
+            "$n 条 · $stale · $when_$v6part"
         }
     } catch (t: Throwable) {
         "读取失败：${t.message}"
@@ -1001,6 +1087,7 @@ private fun VpnState.merge(raw: String): VpnState {
         exitType = o.optString("exitType", exitType),
         exitColo = o.optString("exitColo", exitColo),
         exitInfoState = o.optString("exitInfoState", exitInfoState),
+        exitAvoidSkips = o.optInt("exitAvoidSkips", exitAvoidSkips),
     )
 }
 
@@ -1165,6 +1252,11 @@ data class VpnState(
     val exitColo: String = "",
     /** pending = 查询中，ok = 已拿到，failed = 三路都没查到（界面不再一直转圈）。 */
     val exitInfoState: String = "",
+    /**
+     * 本次连接里因「出口国家在回避表里」而跳过的端点数（0 = 没回避或一次就命中）。
+     * 界面用它说明「已试 N 个端点仍为 CN」；只在已连接时有意义。
+     */
+    val exitAvoidSkips: Int = 0,
     /**
      * 引擎判定「这次会话已经死掉」（连续探测失败且完全没数据流动），
      * 等上层断开重连。WarpVpnService 的看门狗读它来触发自动换点重连。

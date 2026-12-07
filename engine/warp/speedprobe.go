@@ -302,6 +302,260 @@ func speedProbePathViaTO(
 	return int64(med), ""
 }
 
+// speedProbeUploadBytes 是每条上传流声明的体量：256 MiB。
+// 必须远大于「窗口内能发完的量」—— 发完 body 的流会提前退出，预热后的
+// 采样区间就读不到新字节、探针报「预热后没有新数据」（回环上 64 MiB 不到
+// 1 秒就发完了，0.2.116 全量测试里复现过）。窗口结束由 stop() 统一掐断，
+// 声明的量不会真发完。
+const speedProbeUploadBytes = 1 << 30
+
+// uploadProbeBlock 是上传探针的发送体：一块 32 KiB 的伪随机数据。
+// TLS 本身不压缩，全零也能测；伪随机是为防中间设备按内容压缩/去重导致读数虚高。
+var uploadProbeBlock = makeUploadProbeBlock()
+
+func makeUploadProbeBlock() []byte {
+	b := make([]byte, 32<<10)
+	x := uint64(0x9E3779B97F4A7C15)
+	for i := range b {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		b[i] = byte(x)
+	}
+	return b
+}
+
+// speedProbeUploadVia 用多流并发量一次上行稳态吞吐（字节/秒），与下载探针
+// speedProbeVia 完全对偶。
+//
+// 为什么必须补这一档（2026-12-07 真机，Bug 5）：引擎里所有测速都只量下载
+// （`/__down`），上传从来没量过 —— 用户在浏览器 Speedtest 上看到「下载
+// 253 Mbps、上传 0.00 Mbps」时，引擎没有任何数据能回答「隧道本身到底能不
+// 能上行」。测速目标与下载探针相同（speed.cloudflare.com，官方 `POST /__up`
+// 端点，见 developers.cloudflare.com/network-quality/reference/
+// measurement-endpoints），同一条隧道、同一台服务器：
+//   - 上传也跑不起来 → 上行路径真有问题（MTU/分片/运营商），再查隧道；
+//   - 上传正常、只有 Speedtest 的 0.00 → 测速服务器/路由的问题，与隧道无关。
+func speedProbeUploadVia(
+	ctx context.Context,
+	open speedProbeDialer,
+	tlsHost string,
+	streams int,
+	warmup, window time.Duration,
+) (int64, string) {
+	return speedProbeUploadViaTO(ctx, open, tlsHost, streams, warmup, window, speedProbeConnectTO)
+}
+
+func speedProbeUploadViaTO(
+	ctx context.Context,
+	open speedProbeDialer,
+	tlsHost string,
+	streams int,
+	warmup, window time.Duration,
+	connectTO time.Duration,
+) (int64, string) {
+	if open == nil {
+		return 0, "没有拨号函数"
+	}
+	if streams <= 0 {
+		streams = speedProbeStreams
+	}
+	if warmup <= 0 {
+		warmup = speedProbeWarmup
+	}
+	if window <= 0 {
+		window = speedProbeWindow
+	}
+	if connectTO <= 0 {
+		connectTO = speedProbeConnectTO
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		total atomic.Int64
+		live  atomic.Int32
+		done  atomic.Int32
+		mu    sync.Mutex
+		conns []net.Conn
+		errs  []string
+		wg    sync.WaitGroup
+	)
+	addConn := func(c net.Conn) {
+		mu.Lock()
+		conns = append(conns, c)
+		mu.Unlock()
+	}
+	addErr := func(stage string, err error) {
+		mu.Lock()
+		if len(errs) < streams {
+			errs = append(errs, stage+": "+shortErr(err))
+		}
+		mu.Unlock()
+	}
+	firstErr := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(errs) == 0 {
+			return ""
+		}
+		return errs[0]
+	}
+	stop := func() {
+		mu.Lock()
+		cs := conns
+		conns = nil
+		mu.Unlock()
+		for _, c := range cs {
+			_ = c.Close()
+		}
+	}
+
+	reqLine := fmt.Sprintf(
+		"POST /__up?bytes=%d HTTP/1.1\r\nHost: %s\r\nUser-Agent: xehn-speed/1\r\n"+
+			"Accept: */*\r\nContent-Type: application/octet-stream\r\n"+
+			"Content-Length: %d\r\nConnection: close\r\n\r\n",
+		speedProbeUploadBytes, tlsHost, speedProbeUploadBytes)
+
+	for i := 0; i < streams; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer done.Add(1)
+
+			dctx, dcancel := context.WithTimeout(runCtx, connectTO)
+			conn, err := open(dctx)
+			if err != nil {
+				dcancel()
+				addErr("连接", err)
+				return
+			}
+			addConn(conn)
+
+			var rw net.Conn = conn
+			if tlsHost != "" {
+				tc := tls.Client(conn, &tls.Config{
+					ServerName: tlsHost,
+					NextProtos: []string{"http/1.1"},
+				})
+				if err := tc.HandshakeContext(dctx); err != nil {
+					dcancel()
+					addErr("TLS", err)
+					return
+				}
+				rw = tc
+			}
+			// 与下载探针同一条规则：建连/TLS 的 ctx 到这里就没用了，不能 defer
+			// 到 goroutine 结束，否则部分 dialer 会把 ctx 取消当成连接作废。
+			dcancel()
+			if _, err := io.WriteString(rw, reqLine); err != nil {
+				addErr("请求", err)
+				return
+			}
+			live.Add(1)
+			// 只写不读：服务端在读完 body 后才回响应，而我们按窗口停写；
+			// 等响应再写会死锁。服务端提前拒收（非 200/连接重置）时 Write
+			// 会直接报错，这条流退出并计入 errs。
+			for written := int64(0); written < speedProbeUploadBytes; {
+				if runCtx.Err() != nil {
+					return
+				}
+				n, werr := rw.Write(uploadProbeBlock)
+				if n > 0 {
+					total.Add(int64(n))
+					written += int64(n)
+				}
+				if werr != nil {
+					addErr("上传", werr)
+					return
+				}
+			}
+		}()
+	}
+
+	// 等第一条流开始出数据。全部流都在建连阶段失败时立刻返回，不要白等。
+	readyBy := time.Now().Add(connectTO + 2*time.Second)
+	allDone := int32(0)
+	for total.Load() == 0 {
+		if ctx.Err() != nil {
+			stop()
+			wg.Wait()
+			return 0, "测速被取消"
+		}
+		if done.Load() == int32(streams) && total.Load() == 0 {
+			allDone = 1
+			break
+		}
+		if time.Now().After(readyBy) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if total.Load() == 0 {
+		stop()
+		wg.Wait()
+		if e := firstErr(); e != "" {
+			return 0, "没有发出数据（" + e + "）"
+		}
+		if allDone == 1 {
+			return 0, "所有测速流都没发出数据"
+		}
+		return 0, "首字节超时（等待 " + connectTO.String() + "+2s）"
+	}
+
+	// 预热：丢掉慢启动段（时间维度比字节维度稳，慢的流也能被覆盖）。
+	if !sleepCtx(ctx, warmup) {
+		stop()
+		wg.Wait()
+		return 0, "测速被取消"
+	}
+	// 采样：每 250ms 取一次累计字节，算出每个区间的瞬时速率，最后取中位数。
+	// 与下载探针同一口径（丢掉前两个区间，排空缓冲 + 慢启动尾巴）。
+	const tick = 250 * time.Millisecond
+	prev, prevAt := total.Load(), time.Now()
+	rates := make([]float64, 0, 16)
+	deadline := time.Now().Add(window)
+	for {
+		wait := tick
+		if left := time.Until(deadline); left < wait {
+			wait = left
+		}
+		if !sleepCtx(ctx, wait) {
+			stop()
+			wg.Wait()
+			return 0, "测速被取消"
+		}
+		now := time.Now()
+		cur := total.Load()
+		if dt := now.Sub(prevAt).Seconds(); dt >= 0.15 {
+			rates = append(rates, float64(cur-prev)/dt)
+		}
+		prev, prevAt = cur, now
+		if !now.Before(deadline) {
+			break
+		}
+	}
+
+	stop()
+	wg.Wait()
+
+	if len(rates) < 2 {
+		return 0, "样本太短"
+	}
+	if len(rates) > 4 {
+		rates = rates[2:]
+	}
+	med := medianRate(rates)
+	if med <= 0 {
+		return 0, "预热后没有新数据"
+	}
+	return int64(med), ""
+}
+
 // medianRate 取中位数：对偶发的掉速/抖动免疫，比平均值更接近「稳态能跑多少」。
 func medianRate(v []float64) float64 {
 	if len(v) == 0 {

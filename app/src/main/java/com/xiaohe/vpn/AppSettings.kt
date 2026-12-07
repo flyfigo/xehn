@@ -51,7 +51,12 @@ data class AppSettings(
      * 自定义规则，一行一条 `动作,目标`：
      *   direct,example.com     该域名及其子域直连
      *   proxy,1.2.3.0/24       该网段走隧道
-     * `#` 开头是注释。只在「仅代理」模式执行（VPN 模式看不到域名）。
+     * `#` 开头是注释。
+     *
+     * 生效面（见 WarpVpnService.applyRoutePolicy / EngineBridge.ruleLineReport）：
+     *  - IP/CIDR 行在 VPN 模式也生效（全局挖 direct、黑名单抓 proxy、
+     *    绕过大陆并入大陆排除集）；域名行在 VPN 模式不生效（系统 VPN 只看到 IP），
+     *    只在「仅代理」模式（Go SOCKS 面）与订阅模式（mihomo 内核）执行。
      */
     val ruleText: String = "",
     /**
@@ -106,7 +111,32 @@ data class AppSettings(
     val subCustomURL: String = "",
     /** 订阅模式里手选的节点名（[subNodeAuto]=false 时生效）。 */
     val subSelectedNode: String = "",
-    val ipv6: Boolean = false,
+    /**
+     * 避开中国出口（默认开，0.2.116 起）。
+     *
+     * 连上后拿隧道内 Cloudflare trace 的 loc 判定出口国家：落在
+     * [exitBlockedCountries] 里就自动换端点重试（最多 3 次，同一出口 IP
+     * 出现两次即停）；仍为回避国家时接受连接并在首页明确提示，
+     * 不静默、不因此断开。
+     *
+     * 必须说清的期望值（见 docs/egress-country-options.md）：WARP 出口 IP
+     * 来自 Cloudflare 的共享 NAT 池（104.28.x），归属地不随接入 colo 变化，
+     * 换端点只是「再抽一个 NAT IP」—— 池里多数 IP 仍被定位到 CN，
+     * 所以重试未必命中非 CN。需要稳定国外出口时请用 OpenVPN / Psiphon 出口。
+     */
+    val avoidCN: Boolean = true,
+    /** 回避的出口国家（逗号分隔的 ISO-2 大写，默认 "CN"）。 */
+    val exitBlockedCountries: String = "CN",
+    /**
+     * IPv6 开关（默认开，0.2.115 起）。
+     *
+     * 默认开的原因：X / Gemini 这类双栈应用优先走 IPv6；关掉时 ::/0 不进隧道，
+     * v6 流量全部直连，绕过大陆下撞墙（见 FIX_NOTES.md 已定机制）。开着时
+     * ::/0 整段抓进隧道（绕过大陆下 v6 无大陆表，全部走隧道）；隧道出口用
+     * WARP 账号注册到的 v6 地址（见 WarpVpnService.tunIPv6Address），
+     * 不是保留地址 fd00::1。用户在设置里关掉后仍按关掉的算。
+     */
+    val ipv6: Boolean = true,
     val mtu: Int = 1280,
     // 默认只下发 Cloudflare：223.5.5.5 之类的国内解析器会被 leak 测试判成
     // 「DNS 泄露」，而且「绕过大陆」分流会把它们排除在隧道之外（真泄露）。
@@ -120,8 +150,10 @@ data class AppSettings(
      *     国内解析器会被 `ipleak` 之类的站点直接判定为「DNS 泄露」；
      *  2. 给每个解析器加一条 /32（/128）主机路由，保证它们在**黑名单分流**下也
      *     进隧道，而不是从物理网卡直连出去；
-     *  3. 即使没开 IPv6，也把 ::/0 抓进 tun（fail closed）：不抓 v6 时，解析器
-     *     走 v6 的查询会绕过隧道，是最常见的「明明开了 VPN 还泄露」的原因。
+     *  3. 解析器地址各加一条 /32（/128）主机路由（见上条），与 IPv6 开关无关；
+     *     ::/0 是否抓进 tun 由 [ipv6] 决定（见 WarpVpnService.establishTun），
+     *     关掉 IPv6 时 v6 查询走物理网卡（可能泄露，但不断网；旧版 fail closed
+     *     把 ::/0 硬抓进没有 v6 出口的隧道，反而让双栈应用打不开）。
      */
     val dnsGuard: Boolean = true,
     val dnsOff: Boolean = false,
@@ -131,6 +163,35 @@ data class AppSettings(
     /** off / proxy / direct */
     val splitMode: String = "off",
     val splitApps: String = "",
+    /**
+     * 用户规则覆盖模式（UI 模式选择器，见 Rules.kt）：
+     *  - "subscription" 订阅模式：订阅规则为准，用户规则只在订阅没有命中时补位
+     *  - "user-first"   我的规则优先：用户规则先匹配，命中即走用户规则
+     *  - "user-only"    仅我的规则：忽略订阅规则，只用用户规则
+     * 订阅绝不能暂停用户规则：三种模式下用户规则始终参与匹配。
+     * 引擎行为（匹配顺序、订阅暂停时是否保留用户规则）由 Kotlin 路由代理
+     * 按 FIX_NOTES.md 里的字段说明接线；UI 只负责存值与展示。
+     */
+    val userRuleMode: String = "subscription",
+    /**
+     * 结构化用户规则（JSON 数组，元素 {id,type,target,action,groupId,source}，
+     * type 见 Rules.kt 的 RuleType，action = "proxy" | "direct"，
+     * source = "user" | "subscription"）。与扁平 ruleText 双写：
+     * 用户在规则编辑器里保存时同时更新 ruleText，引擎仍读 ruleText。
+     */
+    val userRulesJson: String = "[]",
+    /**
+     * 路由组（JSON 数组，元素 {id,name,color,type,status}，
+     * type = "proxy"|"direct"|"auto"|"other"，status = "ok"|"failed"）。
+     * 空 = 用默认三组（代理 / 直连 / 其他流量）。删组时的继承关系存在这里。
+     */
+    val routeGroupsJson: String = "",
+    /**
+     * 应用分流（JSON 数组，元素 {pkg,action}，action = "proxy" | "direct"）。
+     * 与 splitMode/splitApps 互补：splitApps 是旧的二选一名单，这里是
+     * 每应用独立指定走/不走。空 = 沿用 splitMode/splitApps。
+     */
+    val appRulesJson: String = "[]",
     val theme: String = "light",
     val lang: String = "zh",
     val starred: String = "",
@@ -148,8 +209,26 @@ data class AppSettings(
 
     val isProxyMode: Boolean get() = mode == "proxy"
 
+    /** 出口国家是否在回避表里（大小写不敏感；国家码为空时不算回避）。 */
+    fun isBlockedExitCountry(cc: String): Boolean {
+        val code = cc.trim().uppercase()
+        if (code.length != 2 || !code.all { it in 'A'..'Z' }) return false
+        return exitBlockedCountries.split(',', ';', ' ', '\n')
+            .map { it.trim().uppercase() }.contains(code)
+    }
+
     /** 顶层模式是否为订阅模式（warp 之外的一律当 warp 处理）。 */
     val isSubscription: Boolean get() = connMode == "subscription"
+
+    /**
+     * 用户规则覆盖模式（归一化：未知值一律按 "subscription" 处理）。
+     * 三档只决定匹配顺序，用户规则始终参与匹配，订阅绝不能暂停用户规则
+     * （见 WarpVpnService.effectiveUserCidrs / EngineBridge.effectiveEngineRuleText）。
+     */
+    val effectiveUserRuleMode: String get() = when (userRuleMode) {
+        "user-first", "user-only" -> userRuleMode
+        else -> "subscription"
+    }
 
 
     fun splitAppList(): List<String> =
@@ -173,6 +252,11 @@ object SettingsStore {
     fun load(ctx: Context): AppSettings {
         val p = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
         val d = AppSettings()
+        // IPv6 默认开（0.2.115 起）：老用户存的 false 是旧默认值，一次性迁成 true
+        //（标记 ipv6Migrated，之后用户在设置里关掉就按关掉的算）。新安装直接走默认值。
+        if (!p.contains("ipv6Migrated")) {
+            p.edit().putBoolean("ipv6Migrated", true).putBoolean("ipv6", true).apply()
+        }
         return AppSettings(
             proto = p.getString("proto", d.proto) ?: d.proto,
             psiphon = p.getBoolean("psiphon", d.psiphon),
@@ -202,7 +286,13 @@ object SettingsStore {
             healthGuard = p.getBoolean("healthGuard", d.healthGuard),
             rulePolicy = p.getString("rulePolicy", d.rulePolicy) ?: d.rulePolicy,
             ruleText = p.getString("ruleText", d.ruleText) ?: d.ruleText,
-            ipv6 = p.getBoolean("ipv6", d.ipv6),
+            avoidCN = p.getBoolean("avoidCN", d.avoidCN),
+            exitBlockedCountries = p.getString("exitBlockedCountries", d.exitBlockedCountries) ?: d.exitBlockedCountries,
+            userRuleMode = p.getString("userRuleMode", d.userRuleMode) ?: d.userRuleMode,
+            userRulesJson = p.getString("userRulesJson", d.userRulesJson) ?: d.userRulesJson,
+            routeGroupsJson = p.getString("routeGroupsJson", d.routeGroupsJson) ?: d.routeGroupsJson,
+            appRulesJson = p.getString("appRulesJson", d.appRulesJson) ?: d.appRulesJson,
+            ipv6 = if (p.contains("ipv6Migrated")) p.getBoolean("ipv6", d.ipv6) else true,
             mtu = p.getInt("mtu", d.mtu),
             dns = p.getString("dns", d.dns) ?: d.dns,
             dnsGuard = p.getBoolean("dnsGuard", d.dnsGuard),
@@ -244,6 +334,12 @@ object SettingsStore {
             putBoolean("healthGuard", s.healthGuard)
             putString("rulePolicy", s.rulePolicy)
             putString("ruleText", s.ruleText)
+            putBoolean("avoidCN", s.avoidCN)
+            putString("exitBlockedCountries", s.exitBlockedCountries)
+            putString("userRuleMode", s.userRuleMode)
+            putString("userRulesJson", s.userRulesJson)
+            putString("routeGroupsJson", s.routeGroupsJson)
+            putString("appRulesJson", s.appRulesJson)
             putBoolean("ipv6", s.ipv6)
             putInt("mtu", s.mtu)
             putString("dns", s.dns)

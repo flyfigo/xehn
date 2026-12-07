@@ -249,7 +249,7 @@ fun ModeScreen(
             .navigationBarsPadding(),
     ) {
         MinimalTopBar(
-            title = tr(lang, "模式", "Mode"),
+            title = tr(lang, "提供商", "Providers"),
             backLabel = tr(lang, "返回", "Back"),
             onBack = onBack,
         )
