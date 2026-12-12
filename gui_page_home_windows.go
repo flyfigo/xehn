@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -213,18 +214,62 @@ func (u *natUI) homeLayout() homeGeo {
 	return g
 }
 
+// invalidateKeyBox asks for a repaint of just the region the connect key
+// animates in — its halo, the pulse rings, the status word and the session
+// clock below it. Everything else on the page is unchanged from the frame
+// already on screen.
+//
+// Returns false when the geometry is not usable yet (before the first frame, on
+// another page, or a zero-size client area), so the caller can fall back to a
+// whole-window repaint instead of leaving a stale frame up.
+func (u *natUI) invalidateKeyBox() bool {
+	if u.m.page != pageHome || u.mw == nil || u.k <= 0 || u.dw <= 0 {
+		return false
+	}
+	g := u.homeLayout()
+	if g.discR <= 0 {
+		return false
+	}
+	// The halo reaches R+30 design px and the outer pulse ring R*1.22; 1.45
+	// leaves margin for both at every breakpoint.
+	reach := g.discR * 1.45
+	x := u.sx(g.cx - reach)
+	y := u.sy(g.discCY - reach)
+	w := u.s(reach * 2)
+	h := u.s(reach * 2)
+	if bottom := u.sy(g.uptimeY + g.uptimeH); bottom > y+h {
+		h = bottom - y
+	}
+	return u.invalidateRect(walk.Rectangle{X: x, Y: y, Width: w, Height: h})
+}
+
+// paintHome paints the home page.
 func (u *natUI) paintHome(c *walk.Canvas) {
 	g := u.homeLayout()
+	t := time.Now()
 	u.paintConnectButton(c, g.cx, g.discCY, g.discR)
+	u.span("按键", t)
+	t = time.Now()
 	u.paintHomeUptime(c, g)
+	u.span("时钟", t)
+	t = time.Now()
 	u.paintHomeDropdown(c, g.ddX, g.ddY, g.ddW, g.ddH)
+	u.span("下拉", t)
 	if g.showHint {
+		t = time.Now()
 		u.paintHomeHints(c, g)
+		u.span("提示", t)
 	}
+	t = time.Now()
 	u.paintInfoCard(c, g.x, g.infoY, g.w, g.infoH, g)
+	u.span("信息卡", t)
+	t = time.Now()
 	u.paintTrafficCard(c, g.x, g.trafficY, g.w, g.trafficH, g)
+	u.span("流量卡", t)
 	// Home has no page head, so the appearance pills live in its top-right.
+	t = time.Now()
 	u.paintAppearancePills(c, 18)
+	u.span("外观", t)
 }
 
 // paintHomeUptime is the large mono session clock on its own line below the
@@ -491,13 +536,7 @@ func (u *natUI) paintHomeHints(c *walk.Canvas, g homeGeo) {
 	} else if u.m.psiphon {
 		exit = "Psiphon"
 	}
-	route := tr("已启用")
-	switch u.m.set.ProxyMode {
-	case modeGlobal:
-		route = tr("全局")
-	case modeDirect:
-		route = tr("直连")
-	}
+	route := presetLabel(u.m.set.ProxyMode)
 	capture := tr("系统代理")
 	if u.m.set.CaptureMode == captureTun {
 		capture = "TUN"
@@ -599,21 +638,40 @@ func (u *natUI) paintInfoCard(c *walk.Canvas, x, y, w, h float64, g homeGeo) {
 	labelY, valueY, badgeY := geom(t)
 	u.homeBadge(c, t.x+padX, badgeY, badge, "pin", th.up)
 	ipLabel := tr("本机IP")
+	v6Sub := ""
 	if u.m.connected {
 		ipLabel = tr("出口IP")
+		v6Sub = distinctExitIPv6(u.m.status)
+		if g.compactH && v6Sub != "" {
+			ipLabel = tr("出口IP · IPv6")
+		}
+	}
+	if !g.compactH && v6Sub != "" {
+		labelY -= 6
+		valueY -= 6
 	}
 	u.txt(c, t.x+textX, labelY, t.w-textX-padX, labelH, ipLabel, u.f.f8, th.dim)
 	ip := u.displayIP()
 	if ip == "" {
 		u.txt(c, t.x+textX, valueY, t.w-textX-padX, valueH, "—", valueFont, th.faint)
 	} else {
-		u.txt(c, t.x+textX, valueY, t.w-textX-padX-30, valueH, ip, valueFont, th.text)
-		ipW := float64(u.measure(c, ip, valueFont)) / u.k
+		ipFont := valueFont
+		if strings.Contains(ip, ":") || len(ip) > 18 {
+			ipFont = u.f.f11b
+			if g.compactH || len(ip) > 28 {
+				ipFont = u.f.f10b
+			}
+		}
+		u.txt(c, t.x+textX, valueY, t.w-textX-padX-30, valueH, ip, ipFont, th.text)
+		ipW := float64(u.measure(c, ip, ipFont)) / u.k
 		cx := t.x + textX + ipW + 8
 		if cx > t.x+t.w-30 {
 			cx = t.x + t.w - 30
 		}
 		u.iconButton(c, cx, valueY+(valueH-22)/2, 22, "copyip", "copy", true)
+	}
+	if !g.compactH && v6Sub != "" {
+		u.txt(c, t.x+textX, valueY+valueH-1, t.w-textX-padX, 14, "v6 "+v6Sub, u.f.f8, th.dim)
 	}
 
 	// Country / region: the flag when known, a cyan globe before the first geo
@@ -1545,6 +1603,10 @@ func (u *natUI) vpnNodeSlot(n vpnGateNode) string {
 // is the only thing that produces the three required values: 类型 / 延迟 / 速度
 // (or 失败). Self-reported Ping/Score are deliberately never shown here —
 // they are not measurements.
+//
+// The row paints the three parts in separate columns (see vpnNodePopupRow), so
+// this function is no longer what the picker draws; it stays as the one-place
+// summary used by tests and any caller that wants the whole line at once.
 func vpnNodeLatencyLabel(n vpnGateNode) string {
 	switch n.ProbeState {
 	case "fail":
@@ -1554,9 +1616,37 @@ func vpnNodeLatencyLabel(n vpnGateNode) string {
 		return tr("超时")
 	case "ok":
 		return trf("%s·%dms·%s", n.classTag(), n.ProbeMS, vpnProbeSpeedText(n.MeasuredBps))
+	case "partial":
+		// Handshake proved the relay works; only the speed sample was skipped.
+		// Show the latency it did measure rather than a red 超时.
+		return trf("%s·%dms·%s", n.classTag(), n.ProbeMS, tr("未测速"))
 	default:
 		return tr("未检测")
 	}
+}
+
+// vpnNodeLatencyText is the latency column alone.
+func vpnNodeLatencyText(n vpnGateNode) string {
+	switch n.ProbeState {
+	case "fail":
+		return tr("超时")
+	case "ok", "partial":
+		// "partial" measured a handshake but skipped the speed sample; the
+		// latency is real, so it belongs in this column.
+		return trf("%dms", n.ProbeMS)
+	default:
+		return tr("未检测")
+	}
+}
+
+// vpnNodeSpeedText is the throughput column alone. It is empty unless a real
+// download was measured: printing "0KB/s" next to a node that was never tested
+// claims a measurement that does not exist.
+func vpnNodeSpeedText(n vpnGateNode) string {
+	if n.ProbeState != "ok" || n.MeasuredBps <= 0 {
+		return ""
+	}
+	return vpnProbeSpeedText(n.MeasuredBps)
 }
 
 func vpnProbeSpeedText(bps int64) string {
@@ -2002,6 +2092,39 @@ func (u *natUI) runVPNProbe() {
 						u.m.vpnNodes[i].LatencyMS = o.HandshakeMS
 						u.m.vpnNodes[i].MeasuredBps = o.Bps
 						u.m.vpnNodes[i].ProbeErr = ""
+					} else if o.HandshakeOnly {
+						// Linked and forwarded bytes, but the rate sample did not
+						// reach the floor. Usable: count it, keep its latency,
+						// and show "partial" rather than painting it 超时.
+						okN++
+						u.m.probeResults[o.NodeID] = probeResult{State: "partial", MS: o.HandshakeMS}
+						u.m.vpnNodes[i].ProbeState = "partial"
+						u.m.vpnNodes[i].ProbeMS = o.HandshakeMS
+						u.m.vpnNodes[i].LatencyMS = o.HandshakeMS
+						u.m.vpnNodes[i].MeasuredBps = 0
+						u.m.vpnNodes[i].ProbeErr = ""
+					} else if o.BudgetSkipped() {
+						// The handshake completed, so the relay demonstrably
+						// works; only the speed sample was skipped because the
+						// shared download budget ran out. Count it as usable and
+						// show its handshake latency — painting it 超时 is what
+						// made a 99-node list report 20-30 usable.
+						okN++
+						u.m.probeResults[o.NodeID] = probeResult{State: "partial", MS: o.HandshakeMS}
+						u.m.vpnNodes[i].ProbeState = "partial"
+						u.m.vpnNodes[i].ProbeMS = o.HandshakeMS
+						u.m.vpnNodes[i].LatencyMS = o.HandshakeMS
+						u.m.vpnNodes[i].MeasuredBps = 0
+						u.m.vpnNodes[i].ProbeErr = ""
+					} else if errors.Is(o.Err, context.Canceled) {
+						// The sweep was stopped (window closed, the button
+						// pressed again, mode switched). That says nothing
+						// about the relay, so it must not be painted 失败 —
+						// a half-finished sweep that marks every unvisited
+						// node dead is exactly the "测速把节点测没了" report.
+						u.m.probeResults[o.NodeID] = probeResult{State: "skip"}
+						u.m.vpnNodes[i].ProbeState = ""
+						u.m.vpnNodes[i].ProbeErr = ""
 					} else {
 						failN++
 						u.m.probeResults[o.NodeID] = probeResult{State: "fail", Err: probeFailReason(o)}
@@ -2070,6 +2193,60 @@ func (u *natUI) vpnClassColor(class string) walk.Color {
 	return th.text
 }
 
+// vpnRowCols is the node row's column geometry, in canvas coordinates. It is a
+// separate value (and a separate function) so the layout can be asserted
+// without a canvas: the previous fixed offsets overlapped silently, and nothing
+// in the test suite could have noticed.
+type vpnRowCols struct {
+	nameX, nameW        float64
+	protoX, protoW      float64
+	latX, latW          float64
+	speedX, speedW      float64
+	checkX, checkW      float64
+	rightmostNameEdge   float64
+	leftmostLatencyEdge float64
+}
+
+// vpnNodeRowColumns lays out one relay row left to right: dot, name, transport
+// chip, latency, speed, then the current-pick check.
+//
+// The right-hand three are anchored to the row's right edge and the name takes
+// whatever is left, so the numbers keep their decimal alignment no matter how
+// long a slot name is. Every gap is the same `gap`, which is what the old
+// layout lacked: it ended the name at w-34-124 and began the label at w-150,
+// i.e. the label started 16px BEFORE the name ended.
+func vpnNodeRowColumns(x, w float64) vpnRowCols {
+	const (
+		colCheck = 22.0
+		colSpeed = 78.0
+		colLat   = 66.0
+		colProto = 36.0
+		gap      = 8.0
+		startX   = 34.0
+		margin   = 10.0
+	)
+	var g vpnRowCols
+	g.checkW = colCheck
+	g.checkX = x + w - margin - colCheck
+	g.speedW = colSpeed
+	g.speedX = g.checkX - gap - colSpeed
+	g.latW = colLat
+	g.latX = g.speedX - gap - colLat
+	g.protoW = colProto
+	g.protoX = g.latX - gap - colProto
+	g.nameX = x + startX
+	g.nameW = g.protoX - gap - g.nameX
+	if g.nameW < 40 {
+		g.nameW = 40
+	}
+	g.rightmostNameEdge = g.nameX + g.nameW
+	g.leftmostLatencyEdge = g.latX
+	return g
+}
+
+// vpnNodePopupRow paints one relay row as five fixed slots — dot, name,
+// transport chip, latency, throughput — with the right-hand three right-anchored
+// to the row's right edge.
 func (u *natUI) vpnNodePopupRow(c *walk.Canvas, x, y, w, h float64, n vpnGateNode, cur bool) {
 	id := "pickvpnnode:" + n.id()
 	r := u.r(x+6, y, w-12, h)
@@ -2077,18 +2254,38 @@ func (u *natUI) vpnNodePopupRow(c *walk.Canvas, x, y, w, h float64, n vpnGateNod
 		u.fillRound(c, th.cardHover, r, ctrlRadius)
 	}
 	u.circleFill(c, th.faint, x+20, y+h/2, 3)
-	// Slot only, coloured by class; the class word is inside the slot name.
-	u.txt(c, x+34, y+(h-20)/2, w-34-124, 20, u.vpnNodeSlot(n), u.f.f10, u.vpnClassColor(n.classKey()))
+
+	g := vpnNodeRowColumns(x, w)
+	// Slot name, coloured by class; the class word is inside the name.
+	u.txt(c, g.nameX, y+(h-20)/2, g.nameW, 20, u.vpnNodeSlot(n), u.f.f10, u.vpnClassColor(n.classKey()))
+
+	// Transport chip. Colour, not just text: a udp relay is the one that dies
+	// behind a throttling middlebox, so it is worth noticing at a glance.
+	chipBg := th.accentSoft
+	if n.transport() == "udp" {
+		chipBg = th.line
+	}
+	chipR := u.r(g.protoX, y+(h-18)/2, g.protoW, 18)
+	u.fillRound(c, chipBg, chipR, 4)
+	u.textC(c, strings.ToUpper(n.transport()), u.f.f8, th.dim, chipR)
+
 	latCol := th.faint
 	switch n.ProbeState {
 	case "ok":
 		latCol = th.ok
+	case "partial":
+		// Usable, just not speed-ranked: the neutral colour, never the red
+		// that means "this relay did not answer".
+		latCol = th.dim
 	case "fail":
 		latCol = rx(214, 69, 69)
 	}
-	u.textR(c, vpnNodeLatencyLabel(n), u.f.f8, latCol, u.r(x+w-150, y+(h-18)/2, 96, 18))
+	u.textR(c, vpnNodeLatencyText(n), u.f.f8, latCol, u.r(g.latX, y+(h-18)/2, g.latW, 18))
+	if spd := vpnNodeSpeedText(n); spd != "" {
+		u.textR(c, spd, u.f.f8, th.dim, u.r(g.speedX, y+(h-18)/2, g.speedW, 18))
+	}
 	if cur {
-		u.textC(c, "✓", u.f.f10, th.accent, u.r(x+w-46, y, 28, h))
+		u.textC(c, "✓", u.f.f10, th.accent, u.r(g.checkX, y, g.checkW, h))
 	}
 	u.addSpot(id, r, true)
 }

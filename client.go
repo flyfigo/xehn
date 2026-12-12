@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -15,11 +15,23 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xhwarp/warp-client/internal/cache"
 	"github.com/xhwarp/warp-client/internal/core"
 )
+
+// geoIPTrusted records whether geoip.metadb could actually be parsed.
+//
+// It starts true on purpose: every shipped package carries databases that were
+// validated at build time, and assuming "broken" before any check would drop
+// GEOIP rules for everybody. validateGeoOnStart flips it to false only when the
+// core itself refuses the file — the state that produces "分流只坏了一半"
+// (GEOSITE keeps working, GEOIP matches nothing, mainland IPs get proxied).
+var geoIPTrusted atomic.Bool
+
+func init() { geoIPTrusted.Store(true) }
 
 // ---------------------------------------------------------------------------
 // The client layer: a thin state machine on top of the warpscout engine
@@ -73,6 +85,136 @@ func accountPath() (string, error) {
 	return filepath.Join(d, "warpscout-account.json"), nil
 }
 
+// accountBackupPath is a version-independent copy of the device identity.
+//
+// The live account sits next to the exe (the portable layout), so extracting a
+// new release into a new folder leaves it behind and the next connect decides
+// "not registered yet". Registration then has to reach the Cloudflare API,
+// which is exactly what a censored link cannot do - the account was never the
+// problem, its location was. Keeping a second copy under %APPDATA%\xehn makes
+// an upgrade find the identity again.
+func accountBackupPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, appName, "warpscout-account.json")
+}
+
+// samePath compares two paths the way Windows does: case-insensitively, after
+// cleaning. A backup that resolves to the live file must never be copied onto
+// itself.
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+}
+
+func writeAccountFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o600)
+}
+
+// mirrorAccount refreshes the version-independent copy. Best effort: a failed
+// mirror must never fail the connect or the registration that just succeeded.
+func mirrorAccount(path string) {
+	dst := accountBackupPath()
+	if dst == "" || samePath(dst, path) {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	if err := writeAccountFile(dst, data); err != nil {
+		log.Printf("account: cannot mirror %s -> %s: %v", path, dst, err)
+	}
+}
+
+// siblingAccount looks for another extracted copy next to this one, which is
+// what an upgrade looks like on disk: D:\下载\XEHN.1.1.38\XEHN\ sitting beside
+// D:\下载\XEHN.1.1.39\XEHN\. The newest match wins, so the most recently used
+// identity is the one adopted.
+func siblingAccount(path string) string {
+	install := filepath.Dir(path) // <downloads>\XEHN.1.1.39\XEHN
+	// Two roots, because the depth depends on the layout: a plain install sits
+	// at <dir>\XEHN (siblings under <dir>), while an extracted release sits at
+	// <downloads>\XEHN.1.1.39\XEHN (siblings under <downloads>, one level above
+	// <dir>). Searching only the immediate parent misses every real upgrade.
+	roots := []string{filepath.Dir(install)}
+	if strings.EqualFold(filepath.Base(install), "XEHN") {
+		roots = append(roots, filepath.Dir(filepath.Dir(install)))
+	}
+	var best string
+	var bestMod time.Time
+	consider := func(p string) {
+		if samePath(p, path) {
+			return
+		}
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() || st.Size() == 0 {
+			return
+		}
+		if best == "" || st.ModTime().After(bestMod) {
+			best, bestMod = p, st.ModTime()
+		}
+	}
+	for _, root := range roots {
+		if root == "" || root == "." || root == string(filepath.Separator) {
+			continue
+		}
+		for _, pat := range []string{
+			filepath.Join(root, "*", "XEHN", defaultAccount),
+			filepath.Join(root, "*", defaultAccount),
+			filepath.Join(root, defaultAccount),
+		} {
+			matches, err := filepath.Glob(pat)
+			if err != nil {
+				continue
+			}
+			for _, m := range matches {
+				consider(m)
+			}
+		}
+	}
+	return best
+}
+
+// adoptAccount restores a missing account from the backup copy, or from a
+// sibling install when no backup exists yet. It returns the source it used so
+// the caller can log where the identity came from - "silently found an account"
+// is as hard to debug as "silently lost one".
+func adoptAccount(path string) string {
+	if _, err := os.Stat(path); err == nil {
+		return ""
+	}
+	candidates := []string{accountBackupPath(), siblingAccount(path)}
+	for _, src := range candidates {
+		if src == "" || samePath(src, path) {
+			continue
+		}
+		data, err := os.ReadFile(src)
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		// A file that does not parse is not an identity worth adopting: copying
+		// it would replace "not registered" with "incomplete account".
+		var probe account
+		if json.Unmarshal(data, &probe) != nil || probe.PrivateKey == "" || probe.PeerPublicKey == "" {
+			continue
+		}
+		if err := writeAccountFile(path, data); err != nil {
+			continue
+		}
+		mirrorAccount(path)
+		return src
+	}
+	return ""
+}
+
 func coreDir() (string, error) {
 	d, err := appDir()
 	if err != nil {
@@ -95,6 +237,7 @@ type clientState struct {
 	Proto     string `json:"proto"`
 	Endpoint  string `json:"endpoint"`
 	ExitIP    string `json:"exit_ip,omitempty"`
+	ExitIPv6  string `json:"exit_ipv6,omitempty"`
 	Country   string `json:"country,omitempty"`
 	Colo      string `json:"colo,omitempty"`
 	NodeCity  string `json:"node_city,omitempty"`
@@ -151,6 +294,30 @@ type clientState struct {
 	// read, and the cross-connect speed memory lives in vpngate-speeds.json.
 	MeasuredBps int64 `json:"-"`
 }
+
+// geoProxyAddr returns the live session's mixed port as "127.0.0.1:PORT", or ""
+// when nothing is connected.
+//
+// Geo downloads ride it whenever it exists. This is the whole reason the UI can
+// say "connect first, then update": github.com is unreachable from many
+// mainland links, and a windowsgui process has no HTTP_PROXY in its environment,
+// so without this the download ignored the running tunnel entirely and failed
+// while the browser was working fine.
+func geoProxyAddr() string {
+	st, err := loadState()
+	if err != nil || !st.Connected || st.MixedPort == 0 {
+		return ""
+	}
+	return "127.0.0.1:" + strconv.Itoa(st.MixedPort)
+}
+
+// geoNeedConnectionHint is the one instruction that helps when every download
+// route failed. Any protocol works — the point is only to have a tunnel.
+const geoNeedConnectionHint = "规则数据下载失败：所有下载源都不可达。\n\n" +
+	"请先连接任意协议（WARP / 订阅 / Psiphon 均可），连接成功后回到\n" +
+	"「设置 → 分流」，重新选择一次「绕过大陆」——下载会自动走当前代理完成。\n\n" +
+	"（已内置 jsDelivr 等 CDN 镜像，通常不需要这一步；出现这个提示说明\n" +
+	"当前网络对全部下载源都不通。）"
 
 func loadState() (clientState, error) {
 	var s clientState
@@ -213,6 +380,12 @@ func ensureAccount(ctx context.Context, opts options) error {
 		return err
 	}
 	opts.accountPath = path
+	// An upgrade into a new folder loses the account, and re-registering is
+	// impossible wherever the Cloudflare API is blocked. Restore it before the
+	// "not registered yet" branch turns a moved file into a network mystery.
+	if src := adoptAccount(path); src != "" {
+		log.Printf("account: adopted %s -> %s", src, path)
+	}
 	if opts.freshAccount {
 		if err := runRegisterCmd(ctx, opts); err != nil {
 			return err
@@ -221,6 +394,7 @@ func ensureAccount(ctx context.Context, opts options) error {
 	}
 	if a, err := loadAccount(path); err == nil {
 		applyAccount(a)
+		mirrorAccount(path)
 		return validateAccountFor(opts)
 	}
 	if err := runRegisterCmd(ctx, opts); err != nil {
@@ -245,10 +419,16 @@ func validateAccountFor(opts options) error {
 		return nil
 	}
 	if warpPrivateKey == "" {
-		return fmt.Errorf("尚未注册 WARP 账号：首次连接会自动注册；若一直失败请检查网络后重试，或运行 xehn register")
+		return fmt.Errorf("尚未注册 WARP 账号：首次连接会自动注册；若一直失败请检查网络后重试，或运行 xehn register。旧版本目录里的 warpscout-account.json 可以直接复制到本目录")
 	}
-	if opts.ipFamily() != famV4 && warpAddressV6 == "" {
-		return fmt.Errorf("当前账号没有 IPv6 地址：请在设置里改用 IPv4，或运行 xehn register 重新注册")
+	if opts.ipFamily() != famV4 {
+		if opts.proto == protoMASQUE || opts.proto == protoMASQUEH2 {
+			if masqueAcct == nil || masqueAcct.IPv6 == "" {
+				return fmt.Errorf("当前账号缺少 MASQUE IPv6 地址：请在设置里改用 IPv4，或运行 xehn register 重新注册")
+			}
+		} else if warpAddressV6 == "" {
+			return fmt.Errorf("当前账号没有 IPv6 地址：请在设置里改用 IPv4，或运行 xehn register 重新注册")
+		}
 	}
 	return nil
 }
@@ -432,11 +612,15 @@ func rankEndpointsBySpeed(ctx context.Context, opts options, run protoRun, resul
 	if normalizeRank(opts.endpointRank) != rankSpeed || opts.through != "" {
 		return results, false
 	}
+	probeCap := endpointRankProbeCount
+	if run.isMASQUE() && !run.isH2() {
+		probeCap = masqueRankProbeCount
+	}
 	var idx []int
 	for i := range results {
 		if results[i].Working && results[i].Endpoint != "" && results[i].Speed <= 0 {
 			idx = append(idx, i)
-			if len(idx) >= endpointRankProbeCount {
+			if len(idx) >= probeCap {
 				break
 			}
 		}
@@ -567,7 +751,13 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 		if err != nil {
 			return nil, err
 		}
-		exit := append(mihomoOpenVPNProxy(profile, nestedMTU(opts.mtu)), kv{"dialer-proxy", quoted(baseName)})
+		// Dialled through the carrier on purpose. A direct dial was measured on
+		// this network and is not usable: the relay's port answered a SYN in
+		// 64ms and the first request completed in 0.63s, then the flow died with
+		// "connected host has failed to respond" and every later dial timed out
+		// — the OpenVPN handshake is what DPI fingerprints, so the TCP connect
+		// succeeding proves nothing about whether the tunnel can stay up.
+		exit := append(mihomoOpenVPNProxy(profile, nestedOpenVPNMTU(opts.mtu)), kv{"dialer-proxy", quoted(baseName)})
 		proxyBody = renderProxiesYAML([][]kv{base, exit})
 		egressName = mihomoOpenVPNName
 	case opts.psiphonMode:
@@ -622,6 +812,12 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 	writeLanBlock(&b, opts)
 	fmt.Fprintf(&b, "mode: %s\n", mihomoMode(opts))
 	b.WriteString("log-level: info\n")
+	if opts.psiphonMode {
+		// PROCESS-NAME,psiphon.exe is how the sidecar's own dials reach the
+		// underlay. Without process matching they fall through to MATCH,PSIPHON
+		// and loop straight back into the sidecar.
+		b.WriteString("find-process-mode: always\n")
+	}
 	fmt.Fprintf(&b, "ipv6: %t\n", opts.ipFamily() != famV4)
 	fmt.Fprintf(&b, "external-controller: 127.0.0.1:%d\n", opts.apiPort)
 	// Additive core tunings (S1-4): parallel TCP dials and unified delay
@@ -630,7 +826,7 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 	if opts.tuningsOK {
 		b.WriteString("tcp-concurrent: true\nunified-delay: true\n")
 	}
-	writeDNSAndTun(&b, opts)
+	writeDNSAndTun(&b, opts, dnsEgressGroup(opts))
 
 	b.WriteString("proxies:\n")
 	b.WriteString(proxyBody)
@@ -653,7 +849,10 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 		if baseName != "" {
 			// Psiphon's own dials (its dedicated inbound) go to the base
 			// protocol; everything else — client traffic — exits via Psiphon.
-			fmt.Fprintf(&b, "  - IN-TYPE,SOCKS,%s\n", mihomoBaseGroup)
+			// Match the dedicated underlay port rather than IN-TYPE,SOCKS so
+			// user SOCKS5 connections on mixed-port do not match and bypass
+			// Psiphon and split routing rules.
+			fmt.Fprintf(&b, "  - IN-PORT,%d,%s\n", underlaySocksPort(opts.mixedPort), mihomoBaseGroup)
 			fmt.Fprintf(&b, "  - PROCESS-NAME,psiphon.exe,%s\n", mihomoBaseGroup)
 		}
 		for _, r := range routeRules(opts, mihomoExitGroup) {
@@ -697,38 +896,115 @@ func mihomoMode(o options) string {
 // renderers (WARP and subscription). Subscription mode used to omit them
 // entirely, which left TUN capture with no device and DNS protection inert;
 // one function keeps the two modes honest about the same guarantees.
-func writeDNSAndTun(b *strings.Builder, opts options) {
-	if dns := confDNSList(opts); len(dns) > 0 {
+func writeDNSAndTun(b *strings.Builder, opts options, egress string) {
+	dns := confDNSList(opts)
+	if len(dns) > 0 {
 		b.WriteString("dns:\n  enable: true\n")
 		fmt.Fprintf(b, "  ipv6: %t\n", opts.ipFamily() != famV4)
+		// Bypass mode resolves in two places at once: mainland names must be
+		// answered by a mainland resolver, everything else from the exit. The
+		// shipped list is 8.8.8.8/1.1.1.1 over plain UDP, and on a mainland link
+		// that is either blackholed (a stall per lookup before the next resolver
+		// is tried) or answered by the local ISP — which is both the "domestic
+		// sites are slow" symptom and the DNS leak a test reports. Splitting is
+		// therefore not an optimisation here, it is the fix.
+		split := opts.proxyMode == modeBypass && geoDataReady()
+		var cn []string
+		if split {
+			cn = domesticDNSList(opts)
+		}
+		haveCN := len(cn) > 0
+		// defaultList is what mihomo asks for an ordinary lookup. In split mode
+		// the mainland resolver is the WRONG default: nameserver-policy only
+		// splits geosite:cn and geosite:geolocation-!cn, so every name in
+		// neither category falls through to this list. Measured in 1.1.45 with
+		// AWG single-layer: whoami.ds.akahelp.net (a plain Akamai domain, in
+		// neither category) was resolved by 223.5.5.5 DIRECT, and Akamai's own
+		// authoritative answer reported ecs 171.11.145.0/24 — the home line —
+		// while the session exit was 104.28.245.200. That is a leak with the
+		// exit IP hidden.
+		//
+		// In split mode the default therefore becomes the encrypted foreign
+		// resolver, and the mainland half is the policy's job. Everywhere else
+		// the configured list stays exactly as written.
+		defaultList := cn
+		if split && dnsLeakProtected(opts) {
+			if intl := foreignDoHList(opts, egress); len(intl) > 0 {
+				defaultList = intl
+			}
+		}
+		if len(defaultList) == 0 {
+			defaultList = dns
+		}
+		// A plaintext resolver cannot be reached through a TCP-only exit, and plain
+		// IPv6 UDP DNS inside v6-only WARP frequently fails/drops AAAA answers.
+		// Left alone, mihomo either falls back to DIRECT or fails domain resolution.
+		if dnsLeakProtected(opts) && !split && (!egressCarriesUDP(opts) || opts.ipFamily() == famV6) {
+			if intl := foreignDoHList(opts, egress); len(intl) > 0 {
+				defaultList = intl
+			}
+		}
 		if dnsLeakProtected(opts) {
 			// Resolver queries follow the rule set, and the resolvers used to
 			// reach the proxy servers are declared separately. Without this,
 			// mihomo answers upstream directly even while traffic is proxied.
-			b.WriteString("  respect-rules: true\n  proxy-server-nameserver:\n")
-			for _, s := range dns {
+			b.WriteString("  respect-rules: true\n")
+			// default-nameserver only accepts plain IPs and only exists to
+			// resolve a DoH host before it can be dialled. Declare it when the
+			// split has a domestic resolver, or when the default became a DoH
+			// whose host is a name rather than an IP literal.
+			if boot := dnsBootstrapList(opts, egress, cn); len(boot) > 0 {
+				b.WriteString("  default-nameserver:\n")
+				for _, s := range boot {
+					fmt.Fprintf(b, "    - %s\n", s)
+				}
+			}
+			b.WriteString("  proxy-server-nameserver:\n")
+			// This list dials directly — mihomo parses it with respectRules
+			// false on purpose, because it exists to resolve a proxy server
+			// before that server can be used. So it can never be a foreign
+			// resolver: that is a query leaving from the ISP's address for a
+			// name that has no reason to leave. A domestic resolver answers
+			// the handful of proxy hostnames that are not IP literals, and in
+			// the UDP-less-exit case it replaces the foreign list entirely.
+			psn := cn
+			if len(psn) == 0 {
+				if !egressCarriesUDP(opts) && opts.proxyMode != modeDirect {
+					psn = defaultDomesticDNS
+				} else {
+					psn = dns
+				}
+			}
+			// The rule above is the invariant, not a hint: proxy-server-nameserver
+			// is parsed with respectRules OFF, so every entry in it is a plaintext
+			// query that leaves straight from this machine. Measured in
+			// subscription mode, whose resolver list is foreign-only: 8.8.8.8:53
+			// and 1.1.1.1:53 were each dialled DIRECT from the host, i.e. the
+			// exit IP was hidden and the queries still went out with the ISP's
+			// source address. Fall back to the domestic pair whenever the
+			// selected list carries nothing resolvable in-country.
+			if !hasDomesticResolver(psn) {
+				psn = defaultDomesticDNS
+			}
+			for _, s := range psn {
 				fmt.Fprintf(b, "    - %s\n", s)
 			}
 		}
 		b.WriteString("  nameserver:\n")
-		for _, s := range dns {
+		for _, s := range defaultList {
 			fmt.Fprintf(b, "    - %s\n", s)
 		}
-		// Bypass mode splits resolution as well as traffic: CN domains are
-		// answered by a domestic resolver, directly. Without this every lookup —
-		// baidu.com included — is answered through the tunnel, which costs a
-		// round trip per domain and returns answers computed for an overseas
-		// client, so "direct" traffic still feels slow.
-		if opts.proxyMode == modeBypass && geoDataReady() {
-			cn, intl := domesticDNS(opts), foreignDNS(opts)
-			if cn != "" || intl != "" {
-				b.WriteString("  nameserver-policy:\n")
-				if cn != "" {
-					fmt.Fprintf(b, "    \"geosite:cn\": %s\n", cn)
-				}
-				if intl != "" {
-					fmt.Fprintf(b, "    \"geosite:geolocation-!cn\": %s\n", intl)
-				}
+		if split {
+			// The foreign half is emitted even when the user configured only
+			// foreign resolvers: their choice is honoured as the default
+			// resolver, but a lookup for a proxied domain still has to leave
+			// through the exit rather than from this machine.
+			b.WriteString("  nameserver-policy:\n")
+			if haveCN {
+				fmt.Fprintf(b, "    \"geosite:cn\": %s\n", cn[0])
+			}
+			if intl := foreignDoH(opts, egress); intl != "" {
+				fmt.Fprintf(b, "    \"geosite:geolocation-!cn\": %q\n", intl)
 			}
 		}
 		// An external DNS listener is only useful for TUN-mode hijack, and a
@@ -749,20 +1025,219 @@ func writeDNSAndTun(b *strings.Builder, opts options) {
 		if tunMTU <= 0 {
 			tunMTU = tunnelMTU
 		}
-		fmt.Fprintf(b, "tun:\n  enable: true\n  stack: gvisor\n  mtu: %d\n  auto-route: true\n  auto-detect-interface: true\n", tunMTU)
+		// gvisor is the shipped default. A high-BDP link can be limited by the
+		// userspace TCP stack; WARP_TUN_STACK=mixed (system TCP + gvisor UDP)
+		// or =system lets a user A/B without rebuilding.
+		tunStack := "gvisor"
+		if v := strings.ToLower(strings.TrimSpace(os.Getenv("WARP_TUN_STACK"))); v == "system" || v == "mixed" {
+			tunStack = v
+		}
+		fmt.Fprintf(b, "tun:\n  enable: true\n  stack: %s\n  mtu: %d\n  auto-route: true\n  auto-detect-interface: true\n  inet4-address: [%s]\n  inet6-address: [%s]\n", tunStack, tunMTU, tunPrefixIPv4, tunPrefixIPv6)
+		if opts.tunDevice != "" {
+			// Stable name, so sessions reuse one wintun device instead of
+			// creating a new one per connect. sing-tun turns this into the
+			// device GUID (MD5), so a crashed session leaves a phantom node
+			// that would make the next CreateAdapter fail with "Cannot create
+			// a file when that file already exists" — the connect path sweeps
+			// that orphan first (core.CleanStaleWintun).
+			fmt.Fprintf(b, "  device: %q\n", opts.tunDevice)
+		}
 		if dnsLeakProtected(opts) {
 			// Covers applications that ignore the system resolver: their port
 			// 53 traffic enters the tunnel and is answered by mihomo instead
 			// of escaping to the local network's DNS.
 			b.WriteString("  dns-hijack:\n    - any:53\n")
 		}
+		if opts.proxyMode != modeDirect {
+			// Reclaim domain metadata for cached/DoH-resolved TCP TLS/HTTP
+			// flows entering TUN while preserving the original destination IP.
+			// QUIC is sniffed too, and it is not cosmetic. The bypass preset
+			// blocks UDP/443 for every name that is NOT geosite:cn, so a QUIC
+			// flow with no domain attached falls into `NOT GEOSITE,cn` and gets
+			// rejected even when the destination is mainland — the core log
+			// shows 220.181.174.98:443 (Baidu) REJECTed. Adding the sniffer lets
+			// the rule see the SNI and leave domestic QUIC alone.
+			b.WriteString("sniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: false\n  sniff:\n    HTTP:\n      ports: [80, 8080-8880]\n    TLS:\n      ports: [443, 8443]\n    QUIC:\n      ports: [443]\n")
+		}
 	}
+}
+
+// dnsBootstrapList is what goes into default-nameserver: a plaintext resolver
+// used only to resolve a DoH endpoint's hostname before it can be dialled.
+// mihomo accepts plain IPs there, so a DoH whose host is already an IP literal
+// (`https://8.8.8.8/...`) needs none. In bypass mode the domestic resolver is
+// preferred: it answers a CN-side DoH host without a tunnel round-trip.
+// dnsBootstrapList returns the plaintext resolvers used to resolve a DoH
+// server's hostname before that server can be dialled.
+//
+// mihomo accepts only plain IPs here, and a bootstrap that is itself DoH is a
+// contradiction. The mainland list is now encrypted DoH (see
+// defaultDomesticDNS), so its entries must NOT be copied in wholesale — that
+// produced a `default-nameserver` of DoH URLs, which cannot bootstrap anything.
+// Only the plain IPs among them qualify, and when every entry is an IP literal
+// (as the built-in AliDNS/DNSPod pair is) nothing needs bootstrapping at all.
+func dnsBootstrapList(o options, egress string, cn []string) []string {
+	if plain := plainIPsOf(cn); len(plain) > 0 {
+		return plain
+	}
+	// Only the exit-pinned DoH case reaches here. Keep it plaintext: the
+	// bootstrap is what makes the DoH dialable, so it cannot itself be DoH.
+	if !egressCarriesUDP(o) && o.proxyMode != modeDirect {
+		if intl := foreignDoH(o, egress); intl != "" {
+			if _, err := netip.ParseAddr(dohHost(intl)); err == nil {
+				// An IP literal resolves on its own; nothing to bootstrap.
+				return nil
+			}
+			return plainDomesticBootstrap
+		}
+	}
+	for _, s := range confDNSList(o) {
+		if _, err := netip.ParseAddr(strings.SplitN(s, "#", 2)[0]); err == nil {
+			continue
+		}
+		if host := dohHost(s); host != "" {
+			if _, err := netip.ParseAddr(host); err != nil {
+				return plainDomesticBootstrap
+			}
+		}
+	}
+	return nil
+}
+
+// plainIPsOf keeps only the entries that are bare IP literals, dropping any DoH
+// URL. default-nameserver takes IPs only.
+func plainIPsOf(list []string) []string {
+	out := make([]string, 0, len(list))
+	for _, s := range list {
+		addr := strings.SplitN(s, "#", 2)[0]
+		if _, err := netip.ParseAddr(addr); err == nil {
+			out = append(out, addr)
+		}
+	}
+	return out
+}
+
+// dohHost extracts the hostname from a mihomo DoH server string, dropping the
+// `#proxy` fragment and any query so the result is a bare host.
+func dohHost(server string) string {
+	if i := strings.IndexByte(server, '#'); i >= 0 {
+		server = server[:i]
+	}
+	if i := strings.IndexByte(server, '?'); i >= 0 {
+		server = server[:i]
+	}
+	u, err := url.Parse(strings.TrimSpace(server))
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // dnsLeakProtected is the precondition for the DNS hardening block: there has
 // to be a resolver to send and a proxy path for it to follow.
 func dnsLeakProtected(o options) bool {
 	return o.dnsLeak && !o.noDNS && o.proxyMode != modeDirect
+}
+
+// egressCarriesUDP reports whether the exit the session lands on can forward
+// UDP at all. Only the Psiphon sidecar cannot: it is a local socks5 listener,
+// and the outbound that names it is rendered without `udp: true`, so mihomo
+// treats it as a TCP-only proxy.
+//
+// The distinction is load-bearing for DNS. tunnel.go's matcher does
+//
+//	if metadata.NetWork == C.UDP && !adapter.SupportUDP() { continue }
+//
+// inside its rule loop. `continue` moves to the *next rule*, not to the next
+// candidate, so once the resolver's own IP-CIDR rule matches a UDP-only query
+// and the target proxy refuses UDP, every remaining rule is skipped and match()
+// returns its final `proxies["DIRECT"]`. The query is then answered by whatever
+// resolver the ISP provides — silently, because mihomo logs that as an ordinary
+// DIRECT flow rather than as an error.
+//
+// The WARP outbounds declare `udp: true` and honour it. The OpenVPN outbound
+// declares it too, but its transport is TCP-only — third_party/mihomo/openvpn
+// dials TCP and has no datagram path at all. So the declaration lies, SupportUDP
+// answers true, the resolver's IP-CIDR rule matches, the datagram goes nowhere,
+// and the rule loop falls through to DIRECT. Measured on 1.1.61, subscription
+// + OpenVPN + TUN, global preset:
+//
+//	CORE [UDP] mihomo --> 8.8.8.8:53 match Match using SUB-EXIT[OpenVPN Exit]
+//
+// with the exit in Japan, while ipspot reported the resolvers as
+// 219.150.188.233 / .17 / .29 — China Telecom, Henan. The exit was hidden and
+// every lookup still left from the ISP's address. Exactly the Psiphon failure
+// below, through a different lie.
+//
+// Order matters. Psiphon is checked first because it can be layered on a
+// subscription: `connMode == "subscription"` says the *carrier* is a user node,
+// but the exit is still the sidecar's TCP-only socks5. Measured on 1.1.51 with
+// subscription+Psiphon: the rendered config kept the plaintext resolver list
+// (8.8.8.8/1.1.1.1), the IP-CIDR rule pointed at SUB-EXIT, and the core logged
+// `[UDP] mihomo --> 8.8.8.8:53 doesn't match any rule using DIRECT` on a loop
+// while the TCP flows beside it went through the exit. That is a DNS leak with
+// the exit IP hidden — the exact failure this function exists to prevent.
+//
+// OpenVPN is checked next and before the subscription branch, because the exit
+// is what decides: WARP+OpenVPN and subscription+OpenVPN leak identically, and
+// only the carrier differs.
+func egressCarriesUDP(o options) bool {
+	if o.psiphonMode {
+		return false
+	}
+	if o.openvpnMode {
+		return false
+	}
+	if o.connMode == "subscription" {
+		if p, ok := activeSubscriptionProxy(o); ok {
+			return proxyCarriesUDP(p)
+		}
+		return true
+	}
+	return true
+}
+
+func activeSubscriptionProxy(o options) (ProxySpec, bool) {
+	if len(o.customProxies) == 0 {
+		return ProxySpec{}, false
+	}
+	for _, p := range o.customProxies {
+		if p.Name == o.activeProxy {
+			return p, true
+		}
+	}
+	return o.customProxies[0], true
+}
+
+// proxyCarriesUDP reports whether an imported subscription proxy actually carries
+// UDP DNS cleanly inside mihomo. Proxies without udp:true have SupportUDP()=false
+// in mihomo (which makes tunnel.go skip rule matches and leak UDP/53 DIRECT), and
+// HTTP-framed transports (ws/h2/http/grpc) commonly run over CDNs that drop UDP.
+func proxyCarriesUDP(p ProxySpec) bool {
+	if p.Fields != nil {
+		if udp, ok := p.Fields["udp"].(bool); ok && !udp {
+			return false
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Type)) {
+	case "hysteria", "hysteria2", "tuic", "wireguard":
+		return true
+	}
+	if p.Fields == nil {
+		return false
+	}
+	udp, _ := p.Fields["udp"].(bool)
+	if !udp {
+		return false
+	}
+	if netType, ok := p.Fields["network"].(string); ok {
+		switch strings.ToLower(strings.TrimSpace(netType)) {
+		case "", "tcp":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // routeRules renders the rules the selected preset describes. The order is
@@ -774,12 +1249,19 @@ func dnsLeakProtected(o options) bool {
 // HTTP/3 working for the sites where it is actually an improvement (Bilibili
 // and friends). This is the rule the community configs ship, and v2rayN blocks
 // udp/443 in every preset.
-const quicBlockRule = "AND,(AND,(DST-PORT,443),(NETWORK,UDP)),(NOT,((GEOSITE,cn))),REJECT"
+//
+// REJECT-DROP, not REJECT. A plain REJECT answers the QUIC attempt with an
+// ICMP/RST-style failure, and Chrome surfaces that to the page as
+// ERR_CONNECTION_CLOSED instead of quietly falling back — measured on
+// www.speedtest.net (which advertises h3 via Alt-Svc). Dropping the datagram
+// silently lets Chrome's QUIC probe time out in ~300ms and retry over TCP,
+// which is the behaviour this rule was always meant to produce.
+const quicBlockRule = "AND,(AND,(DST-PORT,443),(NETWORK,UDP)),(NOT,((GEOSITE,cn))),REJECT-DROP"
 
 // quicBlockRuleAll is the version without the CN exclusion, for global mode:
 // there is no geo rule set to ask, and everything not local belongs in the
 // tunnel anyway.
-const quicBlockRuleAll = "AND,(AND,(DST-PORT,443),(NETWORK,UDP)),REJECT"
+const quicBlockRuleAll = "AND,(AND,(DST-PORT,443),(NETWORK,UDP)),REJECT-DROP"
 
 // privateRules keep the LAN local. A router page, a NAS or a printer does not
 // exist at the exit, and routing them through it is the difference between
@@ -812,16 +1294,28 @@ func routeRules(o options, egress string) []string {
 		return nil
 	}
 	geo := geoDataReady()
+	// GEOIP needs a database the core can actually parse. A truncated
+	// geoip.metadb passes the size floor, loads without error, and then matches
+	// NOTHING — every mainland IP falls through to the exit while GEOSITE keeps
+	// working, which reads as "分流只坏了一半". The startup check records the
+	// verdict (see validateGeoOnStart); until it runs, trust the files.
+	geoIP := geo && geoIPTrusted.Load()
 	var rules []string
 	if o.proxyMode == modeGlobal {
-		// Global keeps the LAN and the QUIC block; the MATCH fallback sends
-		// everything else to the exit.
+		// Global keeps the LAN, guarded DoH block and the QUIC block; the MATCH
+		// fallback sends everything else to the exit.
 		rules = append(rules, quicBlockRuleAll)
+		rules = append(rules, dnsGuardDoHBlockRules(o)...)
 		return append(rules, privateRules()...)
 	}
 	if geo {
 		rules = append(rules, quicBlockRule)
+	} else {
+		// Without geodata we cannot isolate domestic QUIC, so block all UDP/443
+		// to force TCP/TLS through the tunnel rather than stalling UDP-less exits.
+		rules = append(rules, quicBlockRuleAll)
 	}
+	rules = append(rules, dnsGuardDoHBlockRules(o)...)
 	if dnsLeakProtected(o) {
 		rules = append(rules, dnsServerRules(o, egress)...)
 	}
@@ -848,13 +1342,16 @@ func routeRules(o options, egress string) []string {
 			rules = append(rules, "DOMAIN-SUFFIX,"+d+",DIRECT")
 		}
 		rules = append(rules,
-			"GEOSITE,cn,DIRECT",
-			// no-resolve: without it mihomo resolves the target just to test
-			// GeoIP, and that lookup travels through the tunnel — the exact
-			// per-domain round trip this preset is supposed to avoid. GEOSITE
-			// already covers CN domains; this rule is for literal IPs.
-			"GEOIP,CN,DIRECT,no-resolve",
-			"GEOSITE,geolocation-!cn,"+egress)
+			"GEOSITE,cn,DIRECT")
+		if geoIP {
+			rules = append(rules,
+				// no-resolve: without it mihomo resolves the target just to test
+				// GeoIP, and that lookup travels through the tunnel — the exact
+				// per-domain round trip this preset is supposed to avoid.
+				// GEOSITE already covers CN domains; this rule is for literal IPs.
+				"GEOIP,CN,DIRECT,no-resolve")
+		}
+		rules = append(rules, "GEOSITE,geolocation-!cn,"+egress)
 	}
 	return rules
 }
@@ -867,6 +1364,55 @@ func routingFallback(o options, egress string) string {
 	return egress
 }
 
+// dnsGuardDoHBlockRules prevents browsers (e.g. Chrome/Windows 11 opportunistic
+// DoH) from silently upgrading our host DNS guard resolvers (223.5.5.5,
+// 119.29.29.29, etc.) to port 443/853 and bypassing mihomo's UDP/53 dns-hijack.
+// Rejecting 443/853 to those IPs forces the browser back to port 53 so mihomo
+// resolves all lookups according to nameserver / nameserver-policy without leaking
+// or hammering 223.5.5.5:443 through an exit tunnel.
+func dnsGuardDoHBlockRules(o options) []string {
+	if !o.tunMode || !dnsLeakProtected(o) {
+		return nil
+	}
+	explicitTLS := map[string]bool{}
+	// Every resolver the render will actually use, not just the user's list.
+	//
+	// The mainland half is now encrypted DoH (defaultDomesticDNS), so the block
+	// must exempt exactly those endpoints — otherwise the client rejects its own
+	// resolver. Measured before this fix: `223.5.5.5:443 ... using REJECT` in the
+	// core log and every mainland name returning an empty answer.
+	scan := append([]string{}, confDNSList(o)...)
+	scan = append(scan, domesticDNSList(o)...)
+	for _, s := range scan {
+		if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "tls://") {
+			if u, err := url.Parse(s); err == nil {
+				explicitTLS[u.Hostname()] = true
+			}
+		}
+	}
+	var cidrParts []string
+	for _, ip := range []string{"223.5.5.5", "119.29.29.29", "2400:3200::1", "2402:4e00::"} {
+		if explicitTLS[ip] {
+			continue
+		}
+		if strings.Contains(ip, ":") {
+			cidrParts = append(cidrParts, "(IP-CIDR6,"+ip+"/128,no-resolve)")
+		} else {
+			cidrParts = append(cidrParts, "(IP-CIDR,"+ip+"/32,no-resolve)")
+		}
+	}
+	if len(cidrParts) == 0 {
+		return nil
+	}
+	ipExpr := cidrParts[0]
+	if len(cidrParts) > 1 {
+		ipExpr = "(OR," + strings.Join(cidrParts, ",") + ")"
+	}
+	return []string{
+		"AND," + ipExpr + ",(OR,(DST-PORT,443),(DST-PORT,853)),REJECT",
+	}
+}
+
 // dnsServerRules pins the configured resolvers' own addresses to the tunnel.
 // respect-rules only routes the DNS *connection* by rules, so in blacklist mode
 // the MATCH,DIRECT fallback would otherwise send upstream queries out directly
@@ -874,28 +1420,69 @@ func routingFallback(o options, egress string) string {
 // is not reachable from the exit.
 func dnsServerRules(o options, egress string) []string {
 	var rules []string
-	for _, s := range confDNSList(o) {
-		addr, err := netip.ParseAddr(s)
+	seen := map[string]bool{}
+	add := func(entry string) {
+		raw, _, _ := strings.Cut(strings.TrimSpace(entry), "#")
+		if raw == "" {
+			return
+		}
+		host := raw
+		addr, err := netip.ParseAddr(raw)
 		if err != nil {
-			continue
+			host = dohHost(raw)
+			if host == "" {
+				return
+			}
+			addr, err = netip.ParseAddr(host)
 		}
-		target := egress
-		if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
-			target = "DIRECT"
-		}
-		// A domestic resolver has to stay reachable directly: bypass mode asks it
-		// for CN domains, and tunnelling that query is the slowness the preset
-		// exists to avoid.
-		if o.proxyMode == modeBypass && isDomesticResolver(addr.String()) {
-			target = "DIRECT"
-		}
-		if addr.Is6() {
-			rules = append(rules, "IP-CIDR6,"+addr.String()+"/128,"+target)
+		var rule string
+		if err == nil {
+			target := egress
+			if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
+				target = "DIRECT"
+			}
+			// A domestic resolver has to stay reachable directly: bypass mode asks it
+			// for CN domains, and tunnelling that query is the slowness the preset
+			// exists to avoid.
+			if o.proxyMode == modeBypass && isDomesticResolver(addr.String()) {
+				target = "DIRECT"
+			}
+			if addr.Is6() {
+				rule = "IP-CIDR6," + addr.String() + "/128," + target
+			} else {
+				rule = "IP-CIDR," + addr.String() + "/32," + target
+			}
 		} else {
-			rules = append(rules, "IP-CIDR,"+addr.String()+"/32,"+target)
+			target := egress
+			if o.proxyMode == modeBypass && isDomesticDNSDomain(host) {
+				target = "DIRECT"
+			}
+			rule = "DOMAIN," + host + "," + target
+		}
+		if !seen[rule] {
+			seen[rule] = true
+			rules = append(rules, rule)
+		}
+	}
+	for _, s := range confDNSList(o) {
+		add(s)
+	}
+	if (o.proxyMode == modeBypass && geoDataReady()) || !egressCarriesUDP(o) || o.ipFamily() == famV6 {
+		for _, intl := range foreignDoHList(o, egress) {
+			add(intl)
 		}
 	}
 	return rules
+}
+
+func isDomesticDNSDomain(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, d := range cnDNSDomains {
+		if h == d || strings.HasSuffix(h, "."+d) {
+			return true
+		}
+	}
+	return false
 }
 
 // domesticResolvers are the public DNS services inside mainland China. Only
@@ -915,16 +1502,161 @@ var domesticResolvers = map[string]bool{
 
 func isDomesticResolver(s string) bool { return domesticResolvers[s] }
 
-// domesticDNS returns the first configured resolver that lives in mainland
-// China, or "" when the user configured only foreign ones (in which case there
-// is nothing to split with and the policy is skipped).
-func domesticDNS(o options) string {
-	for _, s := range confDNSList(o) {
+// hasDomesticResolver reports whether a resolver list holds at least one
+// mainland resolver. proxy-server-nameserver needs one: it dials directly, so a
+// list made only of foreign resolvers turns every proxy-hostname lookup into a
+// plaintext query sent from this machine's own address.
+func hasDomesticResolver(list []string) bool {
+	for _, s := range list {
 		if domesticResolvers[s] {
-			return s
+			return true
 		}
 	}
-	return ""
+	return false
+}
+
+// defaultDomesticDNS is what a bypass session resolves mainland names with when
+// the user never configured a resolver of their own.
+//
+// DoH, not plaintext. The shipped default list is 8.8.8.8/1.1.1.1/1.0.0.1, and
+// none of those may answer a mainland name — plain UDP to them is blackholed or
+// answered by the local ISP.
+//
+// The mainland pair used to be plain IPs (`223.5.5.5`, `119.29.29.29`), which is
+// the same problem one step closer: every mainland lookup left as plaintext
+// UDP/53, and mainland ISPs intercept ALL UDP/53 regardless of destination. A
+// DNS-leak test then reported the ISP's own resolver — measured on the user's
+// line: `123.161.62.177` and `36.99.143.37`, both Henan Telecom, while the
+// session exit was in Japan and Singapore. That is a genuine leak: the ISP sees
+// every mainland name resolved even though the traffic itself is tunnelled.
+//
+// Encrypted DNS to the SAME providers keeps the mainland geolocation (the whole
+// point of splitting) and removes the interception. IP-literal URLs are used on
+// purpose: they need no bootstrap lookup, so this list works before any
+// resolver exists.
+var defaultDomesticDNS = []string{
+	// The SECONDARY addresses of each provider, on purpose.
+	//
+	// The primary pair (223.5.5.5 / 119.29.29.29) is what the host DNS guard
+	// points the adapters at, and dnsGuardDoHBlockRules rejects 443/853 to those
+	// exact IPs so a browser cannot silently upgrade them to DoH and bypass the
+	// port-53 hijack. Reusing them here would make the client reject its own
+	// resolver — measured: `223.5.5.5:443 ... using REJECT` and every mainland
+	// name answering empty.
+	//
+	// These secondaries serve the same DoH with certificates that cover the IP,
+	// so no bootstrap lookup is needed and the block rules stay intact.
+	"https://223.6.6.6/dns-query",  // AliDNS secondary
+	"https://1.12.12.12/dns-query", // DNSPod secondary
+}
+
+// plainDomesticBootstrap is the plaintext pair used ONLY to bootstrap a DoH
+// server whose host is a name. It never answers user queries, so it cannot leak
+// a browsing history — at most it reveals that this client uses AliDNS/DNSPod,
+// and only when the DoH endpoints are given by name rather than by IP.
+var plainDomesticBootstrap = []string{"223.5.5.5", "119.29.29.29"}
+
+// domesticDNSList returns every mainland resolver the user configured. Only when
+// nothing was configured at all — so the list in play is our own default — does
+// it supply the built-in pair: that default is 8.8.8.8/1.1.1.1, which cannot
+// answer a mainland name, and resolving baidu.com abroad is the bug this split
+// exists to fix. An explicit custom list is left alone, even if it has no
+// domestic entry.
+func domesticDNSList(o options) []string {
+	var out []string
+	for _, s := range confDNSList(o) {
+		if domesticResolvers[s] {
+			out = append(out, s)
+		}
+	}
+	// "No list configured" and "the mode filled in its own default" are the same
+	// case for this decision: neither is a user asking to resolve mainland names
+	// abroad. Missing the second one is what silently dropped
+	// `nameserver-policy: "geosite:cn"` from subscription mode and made every
+	// mainland site resolve through the exit (measured: 大陆站点连通 6%).
+	if len(out) == 0 && (o.dns == "" || o.dns == o.dnsForeignDefault) {
+		return defaultDomesticDNS
+	}
+	return out
+}
+
+// dnsEgressGroup names the group a foreign lookup has to leave through. Pinning
+// the resolver to it is what turns "resolve abroad" into "resolve abroad, from
+// there"; without a tag mihomo dials the resolver from this machine, which is
+// precisely the leak a DNS test reports.
+func dnsEgressGroup(o options) string {
+	if o.connMode == "subscription" {
+		return subExitGroup
+	}
+	switch {
+	case o.openvpnMode:
+		return mihomoOpenVPNGroup
+	case o.psiphonMode:
+		return mihomoExitGroup
+	}
+	return mihomoBaseGroup
+}
+
+// foreignDoH is the resolver for the domains this preset sends through the
+// tunnel. Plain UDP cannot be used for it: it either leaks to the local resolver
+// or is dropped outright, and a SOCKS5 exit generally has no UDP ASSOCIATE, so
+// DoH over the exit's TCP is the one form that both leaves the country and comes
+// back with an answer. A dead exit then fails the lookup instead of quietly
+// answering from the ISP, which is the behaviour a leak test should see.
+func foreignDoH(o options, egress string) string {
+	list := foreignDoHList(o, egress)
+	if len(list) == 0 {
+		return ""
+	}
+	return list[0]
+}
+
+// foreignDoHList returns all configured non-domestic resolvers (upgraded to DoH
+// when given as plain IPs) followed by redundant public DoH fallbacks so one
+// rate-limited or unreachable resolver cannot stall TUN DNS lookups.
+func foreignDoHList(o options, egress string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(base string) {
+		if base == "" || seen[base] {
+			return
+		}
+		seen[base] = true
+		if egress == "" {
+			out = append(out, base)
+		} else {
+			out = append(out, base+"#"+egress)
+		}
+	}
+	for _, s := range confDNSList(o) {
+		if domesticResolvers[s] {
+			continue
+		}
+		// An endpoint the user already encrypted is kept as written; a plain
+		// address is upgraded, because that is the form that cannot leak.
+		if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "tls://") {
+			add(s)
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil &&
+			!addr.IsPrivate() && !addr.IsLoopback() && !addr.IsLinkLocalUnicast() {
+			if addr.Is6() {
+				add("https://[" + addr.String() + "]/dns-query")
+			} else {
+				add("https://" + addr.String() + "/dns-query")
+			}
+		}
+	}
+	if o.ipFamily() == famV6 {
+		add("https://[2606:4700:4700::1111]/dns-query")
+		add("https://[2606:4700:4700::1001]/dns-query")
+		add("https://[2001:4860:4860::8888]/dns-query")
+	} else {
+		add("https://8.8.8.8/dns-query")
+		add("https://1.1.1.1/dns-query")
+		add("https://1.0.0.1/dns-query")
+	}
+	return out
 }
 
 // foreignDNS is the mirror image: the first configured resolver outside
@@ -969,6 +1701,29 @@ func geoDataReady() bool {
 	return bigEnough("geosite.dat") && bigEnough("geoip.dat")
 }
 
+// validateGeoOnStart parses the databases once, off the connect path, and
+// records the verdict for routeRules.
+//
+// Why it is needed at all: GeoDataReady only checks size, and a truncated
+// geoip.metadb passes that floor. mihomo then loads it without complaining and
+// GEOIP,CN silently matches nothing — the split still "works" for domains
+// (GEOSITE) while every mainland IP takes the exit, and the home page's country
+// tile falls back to "—" because nothing resolves the exit IP either. That is
+// exactly the 1.1.56 report. Dropping the GEOIP rule is a graceful half-split;
+// keeping it against broken data is a silent total failure.
+func validateGeoOnStart() {
+	dir, err := coreDir()
+	if err != nil || !core.GeoDataReady(dir) {
+		return
+	}
+	if verr := core.GeoDataValidCached(dir); verr != nil {
+		geoIPTrusted.Store(false)
+		log.Printf("geo: geoip.metadb 无法被内核解析（%v），本次分流只用域名规则，并安排重新下载", verr)
+		return
+	}
+	geoIPTrusted.Store(true)
+}
+
 // dataPlaneSources are the URLs a data-plane probe proves itself with, tried in
 // order until one answers. Every one is a hostname, so a completed request
 // through the mixed port exercises DNS + TCP + TLS + HTTP inside the tunnel in
@@ -984,10 +1739,33 @@ var dataPlaneSources = []string{
 	// The IP echo sits before Cloudflare's trace on purpose: VPN Gate exits
 	// intermittently cannot reach Cloudflare at all, and the probe budget used
 	// to be spent entirely on the two Cloudflare sources before this one was
-	// tried. ipify answers with the exit IP, which is what the home tile needs;
-	// the trace only adds colo/city when Cloudflare is reachable.
-	"https://api.ipify.org",
+	// tried. The echo answers with the exit IP, which is what the home tile
+	// needs; the trace only adds colo/city when Cloudflare is reachable.
+	//
+	// This used to be api.ipify.org, which is a false-failure generator: that
+	// hostname resets the TLS handshake from mainland China on *every* attempt
+	// (measured without any tunnel: curl exit 35, "Recv failure: Connection was
+	// reset", HTTP 000). A three-source probe that spends its budget on a
+	// source that can never answer reports a healthy exit as dead — exactly
+	// the "connected, then red errors a moment later" report on an OpenVPN
+	// session whose relay was fine. Only use echoes verified reachable from
+	// the host the probe runs on.
+	"https://api64.ipify.org",
 	"https://www.cloudflare.com/cdn-cgi/trace",
+	// Last resort for exits that blackhole Cloudflare altogether. amazonaws is
+	// an anycast endpoint with no China presence to speak of, so it is a
+	// genuinely independent fourth opinion rather than another Cloudflare path.
+	"https://checkip.amazonaws.com",
+	// A source that carries NO exit IP on purpose, as a reachability backstop.
+	//
+	// Measured on 1.1.52: a subscription exit that sustained 364 KB/s answered
+	// speed.cloudflare.com with a 2xx and an empty body, and timed out on the
+	// three IP echoes. Every source that could name the exit failed while the
+	// tunnel forwarded bytes perfectly — the probe declared a working session
+	// dead and the guard restarted it. A static CDN object proves the one thing
+	// that matters here (bytes cross the tunnel) and is served from infrastructure
+	// the exits above do not share.
+	"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js",
 }
 
 // probeTimeout bounds one source's round-trip. Deliberately short: with a dead
@@ -1000,7 +1778,18 @@ const probeTimeout = 5 * time.Second
 // only ever bites on the failing path - and there it is what decides how soon a
 // torn-down endpoint is noticed: every second of extra per-probe time is a
 // second of "connected" over a browser that loads nothing.
-const probeBudget = 9 * time.Second
+//
+// It has to be wide enough to actually reach the sources it claims to try.
+// probeBudget was 9s while probeTimeout was 5s, so a probe could only ever
+// attempt two of the four sources: the first burned 5s, the second got the
+// remaining 4s, and the budget was gone. The two that never ran are precisely
+// the two that rescue a filtered egress - cloudflare trace and amazonaws - so a
+// Psiphon exit that blocks ipify looked dead on every single check. Measured on
+// 1.1.51: `数据面探测失败 (3/3): Get "https://api64.ipify.org": context deadline
+// exceeded`, three times in a row, followed by a needless Psiphon restart. Three
+// sources at the full per-source ceiling is the minimum that keeps the promise
+// the source list makes.
+const probeBudget = 3*probeTimeout + time.Second
 
 // fetchExitProbe queries the live tunnel's exit metadata (IP, colo, country)
 // through the local mixed port, so status reflects the running connection.
@@ -1023,13 +1812,17 @@ var (
 )
 
 func exitProbeClient(mixedPort int) *http.Client {
+	// The cache is keyed by port only. The client carries no Timeout: each
+	// request gets its own deadline from fetchExitProbe, which lets one probe
+	// use a wider ceiling for a cold lazy-dialled tunnel while the 2s status
+	// poll keeps the short one — and it keeps the shared connection pool free
+	// of a mutated field two goroutines would otherwise race on.
 	exitProbeMu.Lock()
 	defer exitProbeMu.Unlock()
 	if c, ok := exitProbeClients[mixedPort]; ok {
 		return c
 	}
 	c := &http.Client{
-		Timeout: probeTimeout,
 		Transport: &http.Transport{
 			Proxy: http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
 		},
@@ -1038,88 +1831,152 @@ func exitProbeClient(mixedPort int) *http.Client {
 	return c
 }
 
-func fetchExitProbe(mixedPort int) (clientState, error) {
+// probeSourceResult is one source's answer to "does a request complete?".
+type probeSourceResult struct {
+	state clientState
+	code  int
+	err   error
+	// reachable is true for any 2xx, even one that carries no exit IP (a static
+	// CDN object). It proves the tunnel forwards bytes, which is the question.
+	reachable bool
+}
+
+// probeOneSource asks a single URL through the proxy and classifies the answer.
+func probeOneSource(client *http.Client, u string, timeout time.Duration) probeSourceResult {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return probeSourceResult{err: err}
+	}
+	// speed.cloudflare.com/meta answers 403 (or an empty {}) without a Referer;
+	// every other /meta caller (fetchMeta, the speed test) sets metaReferer.
+	// Without it the primary source always refuses, so the probe could never
+	// populate colo/country/city from a live tunnel.
+	if strings.HasPrefix(u, "https://speed.cloudflare.com") {
+		req.Header.Set("Referer", metaReferer)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return probeSourceResult{err: err}
+	}
+	body := make([]byte, 4096)
+	n, _ := resp.Body.Read(body)
+	resp.Body.Close()
+	raw := string(body[:n])
 	var out clientState
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Not evidence. 502/504 is mihomo reporting that its own dial through
+		// the tunnel timed out — the canonical dark tunnel — and a 4xx is an
+		// edge refusing this exit.
+		return probeSourceResult{code: resp.StatusCode}
+	}
+	m := parseMeta(raw)
+	if m.colo != "" {
+		out.Country, out.Colo, out.NodeCity = m.loc, m.colo, m.coloCity
+	}
+	if m.ip != "" {
+		out.ExitIP = m.ip
+	}
+	if out.ExitIP == "" {
+		if ip := traceField(raw, "ip"); ip != "" {
+			out.ExitIP = ip
+		}
+	}
+	if out.ExitIP == "" {
+		// ipify answers with the bare address as the whole body.
+		if ip := strings.TrimSpace(raw); net.ParseIP(ip) != nil {
+			out.ExitIP = ip
+		}
+	}
+	return probeSourceResult{state: out, code: resp.StatusCode, reachable: true}
+}
+
+// fetchExitProbe answers "does a real request complete through this proxy?".
+// A zero sourceTimeout/budget means the steady-state values (probeTimeout,
+// probeBudget); the connect gate passes a wider pair for its first probe on a
+// lazily-dialled protocol, where the very request it sends is also the one that
+// triggers the tunnel's dial.
+//
+// All sources are asked AT ONCE, first success wins.
+//
+// They used to be walked in sequence under a shared budget, which made the
+// verdict depend on which source happened to be slow rather than on whether the
+// tunnel worked. Measured on 1.1.52 against a subscription exit that carries
+// 364 KB/s perfectly well: speed.cloudflare.com returned a 2xx with an EMPTY
+// body (its /__down is throttled for some exits), the request still burned the
+// per-source ceiling, and the probe spent its whole budget before reaching the
+// sources that would have answered. The health guard then saw three consecutive
+// failures and tore a working session down — the "connects, then drops and
+// reconnects" report.
+//
+// Racing them fixes both halves: a slow source no longer spends the budget the
+// others needed, and every source gets a chance on every probe.
+func fetchExitProbe(mixedPort int, sourceTimeout, budget time.Duration) (clientState, error) {
+	if sourceTimeout <= 0 {
+		sourceTimeout = probeTimeout
+	}
+	if budget <= 0 {
+		budget = probeBudget
+	}
 	client := exitProbeClient(mixedPort)
+
+	// Per-source ceiling is capped by the whole-probe budget, so one source can
+	// never outlive the probe.
+	timeout := sourceTimeout
+	if budget < timeout {
+		timeout = budget
+	}
+
+	results := make(chan probeSourceResult, len(dataPlaneSources))
+	for _, u := range dataPlaneSources {
+		go func(u string) {
+			results <- probeOneSource(client, u, timeout)
+		}(u)
+	}
+
 	var (
+		out      clientState
+		proven   bool
 		lastErr  error
 		lastCode int
-		proven   bool
 	)
-	started := time.Now()
-	for _, u := range dataPlaneSources {
-		if time.Since(started) > probeBudget {
-			// Out of budget: whatever else the sources might have said, the
-			// answer a user waiting for the internet can use is already no.
-			if lastErr == nil && lastCode == 0 {
-				lastErr = fmt.Errorf("probe via tunnel: no source answered within %s", probeBudget)
+	// Collect every answer. Return early only on a 2xx that also identified the
+	// exit, because that is the one result the UI can show in full.
+	for range dataPlaneSources {
+		r := <-results
+		if r.reachable {
+			if !proven {
+				proven = true
+				out = r.state
 			}
-			break
-		}
-		req, err := http.NewRequest(http.MethodGet, u, nil)
-		if err != nil {
-			lastErr = err
+			if r.state.ExitIP != "" {
+				// Prefer an answer that carries the exit address; it also
+				// carries colo/country when it came from Cloudflare's meta.
+				out = r.state
+				return out, nil
+			}
 			continue
 		}
-		// speed.cloudflare.com/meta answers 403 (or an empty {}) without a
-		// Referer; every other /meta caller (fetchMeta, the speed test) sets
-		// metaReferer. Without it the primary source always refuses, so the
-		// probe could never populate colo/country/city from a live tunnel.
-		if strings.HasPrefix(u, "https://speed.cloudflare.com") {
-			req.Header.Set("Referer", metaReferer)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		body := make([]byte, 4096)
-		n, _ := resp.Body.Read(body)
-		resp.Body.Close()
-		raw := string(body[:n])
-		code := resp.StatusCode
-		if code < 200 || code >= 300 {
-			// Not evidence. 502/504 is mihomo reporting that its own dial
-			// through the tunnel timed out - the canonical dark tunnel - and
-			// a 4xx is an edge refusing this exit. Try the next source
-			// instead of either trusting or dooming the tunnel on it.
+		if r.err != nil {
 			if lastErr == nil {
-				lastCode = code
+				lastErr = r.err
 			}
 			continue
 		}
-		proven = true
-		m := parseMeta(raw)
-		if m.colo != "" {
-			out.Country, out.Colo, out.NodeCity = m.loc, m.colo, m.coloCity
-		}
-		if m.ip != "" {
-			// Cloudflare's meta body carries clientIp, so the primary source
-			// alone answers IP + colo + country and we can stop here.
-			out.ExitIP = m.ip
-		}
-		if out.ExitIP == "" {
-			if ip := traceField(raw, "ip"); ip != "" {
-				out.ExitIP = ip
-			}
-		}
-		if out.ExitIP == "" {
-			// ipify answers with the bare address as the whole body.
-			if ip := strings.TrimSpace(raw); net.ParseIP(ip) != nil {
-				out.ExitIP = ip
-			}
-		}
-		if out.ExitIP != "" {
-			break
+		if lastCode == 0 {
+			lastCode = r.code
 		}
 	}
-	if !proven {
-		if lastErr != nil {
-			return out, lastErr
-		}
-		return out, fmt.Errorf("probe via tunnel: HTTP %d", lastCode)
+	if proven {
+		// The tunnel forwards bytes but no source identified the exit. That is
+		// still a live tunnel: reporting it dead is what tears sessions down.
+		return out, nil
 	}
-	return out, nil
+	if lastErr != nil {
+		return out, lastErr
+	}
+	return out, fmt.Errorf("probe via tunnel: HTTP %d", lastCode)
 }
 
 // traceField pulls one "key=value" line out of Cloudflare's /cdn-cgi/trace body.
@@ -1138,13 +1995,19 @@ func traceField(body, key string) string {
 // explicitly separates the two, because DNS failing while TCP still connects
 // has a different fix (the resolver list) from the tunnel being torn down.
 func probeDNSTunnel(mixedPort int) error {
-	client := &http.Client{
-		Timeout: probeTimeout,
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
-		},
+	// Same cached client as the exit probe: this runs on every connect and on
+	// every retry, and a fresh Transport per call leaks its pool. That client
+	// carries no Timeout on purpose (fetchExitProbe supplies a per-request
+	// deadline), so the deadline is attached here.
+	client := exitProbeClient(mixedPort)
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		"https://dns.google/resolve?name=cloudflare.com&type=A", nil)
+	if err != nil {
+		return err
 	}
-	resp, err := client.Get("https://dns.google/resolve?name=cloudflare.com&type=A")
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1160,48 +2023,112 @@ func probeDNSTunnel(mixedPort int) error {
 	return nil
 }
 
-// fetchV6Probe proves the tunnel carries IPv6 by fetching cloudflare's trace
-// from a v6-only literal address through the proxy: no DNS involved, so the
-// round-trip exercises exactly the v6 data path.
-func fetchV6Probe(mixedPort int) (string, error) {
-	client := &http.Client{
+// v6ProbeClients caches one client per mixed port for the IPv6 probe.
+//
+// fetchV6State runs inside checkDataPlane, which the health guard calls every
+// 10 seconds. Building a fresh Transport on each call leaked a connection pool
+// and its reader goroutines per poll — the same handle/working-set climb
+// documented for the exit probe (see exitProbeClient). The transport is
+// identical for a given port, so one client serves every call.
+var (
+	v6ProbeMu      sync.Mutex
+	v6ProbeClients = map[int]*http.Client{}
+)
+
+func v6ProbeClient(mixedPort int) *http.Client {
+	v6ProbeMu.Lock()
+	defer v6ProbeMu.Unlock()
+	if c, ok := v6ProbeClients[mixedPort]; ok {
+		return c
+	}
+	c := &http.Client{
 		Timeout: 6 * time.Second,
 		Transport: &http.Transport{
 			Proxy: http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
 		},
 	}
-	resp, err := client.Get("https://[2606:4700:4700::1111]/cdn-cgi/trace")
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	body := make([]byte, 4096)
-	n, _ := resp.Body.Read(body)
-	for _, line := range strings.Split(string(body[:n]), "\n") {
-		if v, ok := strings.CutPrefix(line, "ip="); ok {
-			ip := strings.TrimSpace(v)
-			if strings.Contains(ip, ":") {
-				return ip, nil
+	v6ProbeClients[mixedPort] = c
+	return c
+}
+
+// fetchV6State proves the tunnel carries IPv6 by fetching Cloudflare's trace
+// from a v6-only literal address through the proxy (and falling back to
+// api6.ipify.org if the Cloudflare literal refuses). Trace also carries country
+// and colo so v6-only sessions populate the Home geo tile.
+func fetchV6State(mixedPort int) (clientState, error) {
+	client := v6ProbeClient(mixedPort)
+	var lastErr error
+	if resp, err := client.Get("https://[2606:4700:4700::1111]/cdn-cgi/trace"); err == nil {
+		body := make([]byte, 4096)
+		n, _ := resp.Body.Read(body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			raw := string(body[:n])
+			if ip := traceField(raw, "ip"); strings.Contains(ip, ":") {
+				return clientState{
+					ExitIP:   ip,
+					ExitIPv6: ip,
+					Country:  traceField(raw, "loc"),
+					Colo:     traceField(raw, "colo"),
+				}, nil
 			}
+		} else {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
+	} else {
+		lastErr = err
 	}
-	return "", fmt.Errorf("no IPv6 exit in trace reply")
+	if resp, err := client.Get("https://api6.ipify.org"); err == nil {
+		body := make([]byte, 256)
+		n, _ := resp.Body.Read(body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			raw := strings.TrimSpace(string(body[:n]))
+			if addr := net.ParseIP(raw); addr != nil && addr.To4() == nil {
+				return clientState{ExitIP: raw, ExitIPv6: raw}, nil
+			}
+		} else if lastErr == nil {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+	} else if lastErr == nil {
+		lastErr = err
+	}
+	if lastErr != nil {
+		return clientState{}, lastErr
+	}
+	return clientState{}, fmt.Errorf("no IPv6 exit in trace reply")
+}
+
+func fetchV6Probe(mixedPort int) (string, error) {
+	st, err := fetchV6State(mixedPort)
+	return st.ExitIPv6, err
+}
+
+func distinctExitIPv6(s clientState) string {
+	v6 := strings.TrimSpace(s.ExitIPv6)
+	if v6 == "" || v6 == strings.TrimSpace(s.ExitIP) {
+		return ""
+	}
+	return v6
 }
 
 // fetchSessionProbe probes a live session with a source its tunnel can reach:
-// v6-only sessions use the v6 literal, everything else the hostname sources.
+// v6-only sessions use the v6 probe, everything else the hostname sources (and
+// dual-stack also keeps the v6 exit address updated).
 func fetchSessionProbe(mixedPort int, family string) (clientState, error) {
 	if family == famV6 {
-		ip, err := fetchV6Probe(mixedPort)
-		if err != nil {
-			return clientState{}, err
-		}
-		return clientState{ExitIP: ip}, nil
+		return fetchV6State(mixedPort)
 	}
-	return fetchExitProbe(mixedPort)
+	st, err := fetchExitProbe(mixedPort, 0, 0)
+	if err != nil {
+		return st, err
+	}
+	if family == famBoth {
+		if v6st, v6err := fetchV6State(mixedPort); v6err == nil {
+			st.ExitIPv6 = v6st.ExitIPv6
+		}
+	}
+	return st, nil
 }
 
 // writeLanBlock emits allow-lan, bind-address and the optional authentication
@@ -1221,6 +2148,26 @@ func writeLanBlock(b *strings.Builder, opts options) {
 	}
 }
 
+// coldProbeWindow returns the per-source ceiling and whole-probe budget for the
+// first data-plane probe of the given protocol.
+//
+// The first request of a session is special for any protocol whose dial is lazy.
+// WireGuard/AWG handshake while the core reports ready, so 5s (and the 2s retry)
+// is enough. MASQUE does not: mihomo dials CONNECT-IP on the first request
+// through the outbound, and this probe *is* that request — so the 5s ceiling
+// cancels the very dial it is waiting for, and the retry then lands mid-dial and
+// does the same. Measured on this line against 162.159.198.1/2 (LAX, 279-333ms):
+// first request 2.58-4.13s typical and 7.18s on a bad draw, while the same
+// endpoint answers in 0.7-2.4s once warm. A healthy cold endpoint therefore read
+// as dead, which is how four working MASQUE candidates produced three
+// "数据面验证失败" lines and a 90-second connect instead of one 5-second one.
+func coldProbeWindow(proto string) (sourceTimeout, budget time.Duration) {
+	if proto == protoMASQUE || proto == protoMASQUEH2 {
+		return masqueColdProbeTimeout, masqueColdProbeBudget
+	}
+	return probeTimeout, probeBudget
+}
+
 // verifyTunnel is the data-plane gate between "the core process is listening"
 // and "Connected": a tunnel counts only after a real HTTPS round-trip through
 // the mixed port, an IPv6 round-trip when the config asked for v6, and an exit
@@ -1232,13 +2179,18 @@ func verifyTunnel(opts options, logf func(string)) (clientState, error) {
 		return verifyTunnelV6Only(opts, logf)
 	}
 	logf("数据面验证：HTTPS 经隧道访问…")
-	probe, perr := fetchExitProbe(opts.mixedPort)
+	srcTO, budget := coldProbeWindow(opts.proto)
+	probe, perr := fetchExitProbe(opts.mixedPort, srcTO, budget)
 	if perr != nil {
-		// The first probe races the WG handshake (whose trigger packet is
-		// dropped), so one retry absorbs a healthy-but-slow endpoint.
+		// The first probe races the tunnel's own dial (the WG trigger packet is
+		// dropped; a MASQUE CONNECT-IP exchange may not even have started), so
+		// one retry absorbs a healthy-but-slow endpoint. The retry keeps the
+		// same window — dropping back to the steady-state one made the second
+		// attempt a repeat of the first rather than a chance for the dial to
+		// finish.
 		time.Sleep(verifyRetryDelay)
 		logf("首次探测未通过，重试…")
-		probe, perr = fetchExitProbe(opts.mixedPort)
+		probe, perr = fetchExitProbe(opts.mixedPort, srcTO, budget)
 	}
 	if perr != nil {
 		// Say which half broke. Every probe source is a hostname, so a
@@ -1296,8 +2248,9 @@ func verifyTunnel(opts options, logf func(string)) (clientState, error) {
 
 	if family != famV4 {
 		logf("数据面验证：IPv6 经隧道访问…")
-		if v6, err := fetchV6Probe(opts.mixedPort); err == nil {
-			logf("IPv6 数据面验证成功，出口 " + v6)
+		if v6st, err := fetchV6State(opts.mixedPort); err == nil {
+			probe.ExitIPv6 = v6st.ExitIPv6
+			logf("IPv6 数据面验证成功，出口 " + v6st.ExitIPv6)
 		} else {
 			return probe, fmt.Errorf("IPv6 验证失败: %w", err)
 		}
@@ -1322,12 +2275,12 @@ func verifyTunnel(opts options, logf func(string)) (clientState, error) {
 // that same trace, so a second copy would measure nothing new.
 func verifyTunnelV6Only(opts options, logf func(string)) (clientState, error) {
 	logf("数据面验证：IPv6 经隧道访问…")
-	v6, err := fetchV6Probe(opts.mixedPort)
+	v6st, err := fetchV6State(opts.mixedPort)
 	if err != nil {
 		// Same race as the v4 path: the first packet wakes the WG handshake.
 		time.Sleep(verifyRetryDelay)
 		logf("首次 IPv6 探测未通过，重试…")
-		v6, err = fetchV6Probe(opts.mixedPort)
+		v6st, err = fetchV6State(opts.mixedPort)
 	}
 	if err != nil {
 		if derr := probeDNSTunnel(opts.mixedPort); derr != nil {
@@ -1342,20 +2295,26 @@ func verifyTunnelV6Only(opts options, logf func(string)) (clientState, error) {
 		}
 		return clientState{}, fmt.Errorf("IPv6 请求超时/失败（隧道内 DNS 正常）: %w", err)
 	}
-	logf("IPv6 数据面验证成功，出口 " + v6)
+	logf("IPv6 数据面验证成功，出口 " + v6st.ExitIPv6)
 	if derr := probeDNSTunnel(opts.mixedPort); derr == nil {
 		logf("DNS 数据面验证成功")
 	} else {
 		logf("提示：DNS 复核服务不可用（" + derr.Error() + "）")
 	}
-	return clientState{ExitIP: v6}, nil
+	return v6st, nil
 }
 
-// verifyPayloadBytes / verifyPayloadTimeout are the throughput floor the connect
-// gate enforces: 128 KiB within 12s ≈ 11 KiB/s. Deliberately low — a slow but
-// usable tunnel must pass, while a stalled one (which delivers ~0) must not.
+// verifyPayloadBytes is what the connect probe asks the source for, and
+// verifyPayloadTimeout bounds the whole attempt. Neither is a gate any more:
+// the read is ended by the steady-state window (connectWarmup+connectWindow),
+// and the gate is connectGateBytes — a tunnel that moves 64 KiB is carrying
+// data, whether it took a second or ten.
+//
+// It used to be 128 KiB within 12s, and the number that came out of it was
+// reported as "下行实测". On a fast link 128 KiB is a tenth of a second, so the
+// figure was slow start wearing a measurement's clothes.
 const (
-	verifyPayloadBytes   = 128 * 1024
+	verifyPayloadBytes   = connectCapBytes
 	verifyPayloadTimeout = 12 * time.Second
 )
 
@@ -1365,72 +2324,127 @@ const (
 // floor one bounded restart buys another draw; slow-but-working is kept, never
 // failed, because slow beats nothing.
 const (
-	psiphonSpeedProbeBytes   = 3 * 1024 * 1024
+	// A request cap, not a target: the read ends on the steady-state window,
+	// so a fast Psiphon server is measured instead of being cut off mid-slow-
+	// start at 3 MB.
+	psiphonSpeedProbeBytes   = connectCapBytes
 	psiphonSpeedProbeTimeout = 10 * time.Second
 	psiphonMinBps            = 150 * 1024
 	psiphonSpeedRetries      = 1
 )
 
+var throughputPrimaryFmt = "https://speed.cloudflare.com/__down?bytes=%d"
+
+var throughputFallbackURLs = []string{
+	"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js",
+	"https://ajax.googleapis.com/ajax/libs/threejs/r84/three.min.js",
+	"https://unpkg.com/three@0.160.0/build/three.min.js",
+}
+
 // measureDownBps downloads through the tunnel and returns the achieved bytes per
 // second (0 when the probe could not run at all).
-func measureDownBps(mixedPort, bytes int, timeout time.Duration) int64 {
-	client := &http.Client{
+func newCloudflareSpeedRequest(bytes int) (*http.Request, error) {
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf(throughputPrimaryFmt, bytes), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Referer", metaReferer)
+	return req, nil
+}
+
+func doCloudflareSpeedGet(client *http.Client, bytes int) (*http.Response, error) {
+	req, err := newCloudflareSpeedRequest(bytes)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
+}
+
+func newThroughputProbeRequest(idx, bytes int) (*http.Request, error) {
+	if idx == 0 {
+		return newCloudflareSpeedRequest(bytes)
+	}
+	req, err := http.NewRequest(http.MethodGet, throughputFallbackURLs[idx-1], nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", bytes-1))
+	return req, nil
+}
+
+// throughputAttemptOnce runs one transfer under the steady-state caliber and
+// returns its bytes/sec. want is now the byte cap on the request, not a target
+// to be met: the read ends when the steady window closes, and the attempt
+// succeeds once connectGateBytes crossed. Failing on "did not receive all of
+// want" would have made the larger cap look like a failure on any slow relay.
+func throughputAttemptOnce(client *http.Client, idx, want int) (bps int64, got int64, err error) {
+	req, err := newThroughputProbeRequest(idx, want)
+	if err != nil {
+		return 0, 0, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	start := time.Now()
+	s := sampleSteady(resp.Body, connectWarmup, connectSeg, connectWindow, connectCapBytes, connectMinSegs)
+	bps = s.bps(time.Since(start))
+	if s.Bytes < connectGateBytes {
+		// A truncated tail is the relay's own problem; a body this small is
+		// the tunnel's. Say which, since the caller rotates on the difference.
+		return bps, s.Bytes, fmt.Errorf("仅收到 %d 字节（低于 %d 的采样下限）", s.Bytes, connectGateBytes)
+	}
+	return bps, s.Bytes, nil
+}
+
+func newProxyHTTPClient(mixedPort int, timeout time.Duration) *http.Client {
+	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
 			Proxy: http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
 		},
 	}
-	resp, err := client.Get(fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", bytes))
-	if err != nil {
-		return 0
+}
+
+func measureDownBps(mixedPort, bytes int, timeout time.Duration) int64 {
+	client := newProxyHTTPClient(mixedPort, timeout)
+	total := 1 + len(throughputFallbackURLs)
+	var bestBps int64
+	for i := 0; i < total; i++ {
+		bps, got, err := throughputAttemptOnce(client, i, bytes)
+		if err == nil {
+			return bps
+		}
+		if got > 0 && bps > bestBps {
+			bestBps = bps
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0
-	}
-	start := time.Now()
-	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, int64(bytes)))
-	el := time.Since(start).Seconds()
-	if el <= 0 || n <= 0 {
-		return 0
-	}
-	return int64(float64(n) / el)
+	return bestBps
 }
 
 // probeThroughput downloads want bytes through the tunnel and requires the full
 // amount inside the timeout, so a stalled or half-dead data plane is caught at
-// connect time rather than surfacing as "connected, but pages never load". The
-// returned bits per second cover the body transfer only (TLS setup and the
-// request are already done), which is what the speed floor compares.
+// connect time rather than surfacing as "connected, but pages never load". It
+// falls back from speed.cloudflare.com to independent public CDNs because some
+// Cloudflare-fronted exits block loopback speed probes while serving real traffic.
 func probeThroughput(mixedPort, want int, timeout time.Duration) (int64, error) {
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
-		},
+	client := newProxyHTTPClient(mixedPort, timeout)
+	total := 1 + len(throughputFallbackURLs)
+	var lastBps int64
+	var lastErr error
+	for i := 0; i < total; i++ {
+		bps, _, err := throughputAttemptOnce(client, i, want)
+		if err == nil {
+			return bps, nil
+		}
+		lastBps = bps
+		lastErr = err
 	}
-	resp, err := client.Get(fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", want))
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	start := time.Now()
-	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, int64(want)))
-	elapsed := time.Since(start).Seconds()
-	var bps int64
-	if elapsed > 0 && n > 0 {
-		bps = int64(float64(n) / elapsed)
-	}
-	if err != nil {
-		return bps, fmt.Errorf("传输中断于 %d/%d 字节: %w", n, want, err)
-	}
-	if n < int64(want) {
-		return bps, fmt.Errorf("仅收到 %d/%d 字节", n, want)
-	}
-	return bps, nil
+	return lastBps, lastErr
 }
 
 func mustParseURL(u string) *url.URL {

@@ -3,12 +3,16 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,6 +32,50 @@ func stageMsg(s string) {
 	if connectStage != nil {
 		connectStage(s)
 	}
+	// Also to the log. The GUI panel is in-memory, and the CLI installs no stage
+	// sink at all, so every branch decision taken while connecting — which relay
+	// was tried, why it was dropped, whether a pin was honoured — used to exist
+	// only for the duration of one screen. The GUI redirects the log to
+	// xehn.log, which is the file a "connect failed" report arrives with; a
+	// headless run needs the same trace on stderr.
+	log.Printf("[stage] %s", s)
+}
+
+// newTunDeviceName returns the Windows adapter name for a TUN session.
+//
+// The name matters because sing-tun derives the wintun device GUID from it with
+// MD5: reusing a name after a crash collides with the phantom device node that
+// crash left in HKLM\...\Enum\SWD\WINTUN, and WintunCreateAdapter then fails
+// with 0xC0000035 while WintunOpenAdapter cannot open a device that is not
+// present.
+//
+// Minting a fresh random name per connect dodged that collision at the cost of
+// creating a brand new device every session — and because nothing ever opens
+// the abandoned one again, one crash permanently added one 本地连接 N to the
+// user's Network Connections. That is how a user ended up with eighteen.
+//
+// So: prefer a stable name, and fall back to a fresh one only when the device
+// is actually stuck. With a stable name there is one adapter per machine,
+// reused every session, which is also what makes the startup sweep able to
+// adopt and remove it instead of leaving it behind.
+func newTunDeviceName() string {
+	return tunDeviceName
+}
+
+// tunDeviceName is the adapter name every session tries first. Fixed, so it
+// maps to a single wintun device that gets reused rather than accumulating.
+const tunDeviceName = "XEHN"
+
+// freshTunDeviceName mints an unused XEHN-xxxxxx name. Used only as the retry
+// after the stable name turned out to be blocked by a phantom device we could
+// not remove — never as the default, because a new name here means a new
+// permanent adapter.
+func freshTunDeviceName() string {
+	var b [3]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return fmt.Sprintf("XEHN-%x", b)
+	}
+	return fmt.Sprintf("XEHN-%x", uint32(time.Now().UnixNano()))
 }
 
 const (
@@ -50,44 +98,58 @@ const (
 	// psiphonSocksWait: the local SOCKS listener binds in under a second. 60s
 	// only made a dead sidecar look alive for a whole minute.
 	psiphonSocksWait = 12 * time.Second
-	// underlayProbeTimeout: one short round trip proves mihomo forwards through
-	// the underlay. 5s, not 3: a subscription front node is not pre-scanned and
-	// its cold TLS+WS handshake to the relay can exceed 3s on the first dial.
-	underlayProbeTimeout = 5 * time.Second
+	// underlayProbeTimeout: how long the Psiphon underlay gets to prove itself.
+	// The first SOCKS dial also triggers the AWG/WG handshake, and a cold
+	// tunnel can take several seconds; a single 5s attempt treated a healthy
+	// but cold endpoint as dead and rotated through all five. The probe retries
+	// inside this window, so a real dead endpoint still costs seconds, not a
+	// whole Psiphon wait.
+	underlayProbeTimeout = 15 * time.Second
 	// verifyRetryDelay spaces the two tunnel probes: the first request races
 	// the WG handshake (whose trigger packet is dropped), so one retry absorbs
 	// a healthy-but-slow endpoint.
 	verifyRetryDelay = 2 * time.Second
 	// openvpnMaxAttempts caps base-endpoint × relay combinations in one connect.
 	// A VPN Gate relay that cannot handshake is common; the candidates arrive
-	// already ordered (residential block first, then the datacenter fleet), so six
-	// attempts give the failover chain room without turning one connect into a
-	// multi-minute walk through dead nodes.
-	openvpnMaxAttempts = 6
+	// already ordered (residential block first, then the datacenter fleet), so
+	// four attempts give the failover chain room without turning one connect
+	// into a multi-minute walk through dead nodes. It was six, which at 32s a
+	// relay is the 3-minute connect users reported.
+	openvpnMaxAttempts = 4
 	// openvpnWarmupWindow is how long one relay gets to complete its OpenVPN
 	// handshake. mihomo detaches the handshake from the inbound dial (see
-	// openvpnHandshakeTimeout), so the first client request necessarily fails;
-	// repeated requests keep the outbound dialling until the tunnel is up. The
-	// outbound itself gives up after openvpnHandshakeTimeout seconds, so waiting
-	// longer than that only delays the next candidate.
+	// openvpnHandshakeTimeout), so the outbound itself is the thing being
+	// waited on; the window follows that ceiling automatically.
 	openvpnWarmupWindow = time.Duration(openvpnHandshakeTimeout+2) * time.Second
-	// openvpnWarmupReqTimeout bounds one warm-up request. It has to outlast the
-	// outbound's own handshake (2s direct, 5-8s when the relay is carried by a
-	// tunnel): at 4s every request was cancelled mid-handshake and the retry
-	// restarted it, so a healthy relay never linked and the connect rotated
-	// through the whole candidate list reporting "handshake timeout".
-	openvpnWarmupReqTimeout = 12 * time.Second
-	// openvpnSpeedProbeBytes / openvpnSpeedProbeTimeout are the verification
-	// transfer for an OpenVPN exit. Larger than the generic 128 KiB gate
-	// because the same transfer also feeds the speed ranking: 128 KiB is
-	// dominated by TCP slow start and cannot separate a fast relay from one
-	// that merely avoided stalling.
-	// A public VPNGate relay often needs a long TLS/HTTP first byte. 512 KiB in
-	// 12s used to time out while waiting for response headers even though the
-	// small HTTPS probe had already passed, killing a usable relay (and a user
-	// pinned to it) as "隧道能握手但无法传输数据". Halve the payload and give the
-	// first byte room; the speed gate below still filters genuinely slow relays.
-	openvpnSpeedProbeBytes   = 256 * 1024
+	// openvpnProvenWarmupWindow is the window used once the path is known to
+	// work — some candidate in this run either completed a handshake or was
+	// rejected by the relay (AUTH_FAILED), which proves the carrier reaches the
+	// relay's TLS layer and the relay itself answers.
+	//
+	// Measured 2026-12-10: successful handshakes took 2-5s and AUTH_FAILED came
+	// back in 3-4s, while two silent relays burned 31s and 32s each — 64 of an
+	// 84-second connect. After one relay has answered, a second one that says
+	// nothing for 14 seconds is dead, not slow, and waiting 32 more seconds per
+	// candidate only makes a failed relay look like a slow connect.
+	openvpnProvenWarmupWindow = 14 * time.Second
+	// openvpnWarmupProbeTimeout bounds ONE /proxies/delay call. It is the whole
+	// handshake budget, not a per-request slice: the delay endpoint runs the
+	// outbound's own dial, so giving it the full ceiling is what lets a relay
+	// that needs 20-28s actually finish. The old code capped each request at 12s
+	// through an inbound that had already given up at 5s, so nothing could link.
+	openvpnWarmupProbeTimeout = time.Duration(openvpnHandshakeTimeout) * time.Second
+	// openvpnSpeedProbeBytes / openvpnSpeedProbeTimeout bound the verification
+	// transfer for an OpenVPN exit. The byte figure is a request cap now, not a
+	// target: the read ends on the steady-state window, so the same transfer
+	// both proves the relay carries traffic and measures it under the caliber
+	// every other speed number in this program uses.
+	//
+	// It used to be 256 KiB "larger than the generic gate", on the theory that
+	// more bytes beat slow start. It does not — 256 KiB is 20ms at 100 Mbit/s.
+	// A public VPNGate relay needs a long TLS/HTTP first byte, which is why the
+	// timeout stays generous; sampleSteady starts its warmup clock at the first
+	// byte, so waiting for headers costs time but never fakes a slow reading.
+	openvpnSpeedProbeBytes   = connectCapBytes
 	openvpnSpeedProbeTimeout = 20 * time.Second
 	// openvpnMinBps is the usable-speed floor. Relays below it make every page
 	// crawl; the connect loop rotates past up to openvpnSpeedRetries of them,
@@ -100,13 +162,32 @@ const (
 	// picker ranks cached endpoints by ping only, so a handshake that passes
 	// at a few tens of KB/s would otherwise be reported as "connected".
 	// Below this the connect loop rotates to the next endpoint at most once.
-	warpMinBps       = 64 * 1024
-	warpSpeedRetries = 1
-	// The verification transfer is only 128 KiB, so TCP slow start can
-	// under-report a healthy endpoint. Re-measure with a warmer, larger
-	// transfer before deciding it is unusable.
-	warpConfirmBytes   = 512 * 1024
+	warpMinBps       = 256 * 1024
+	warpSpeedRetries = 2
+	// The verification transfer is only a request cap, so TCP slow start no
+	// longer decides the reading — sampleSteady drops it. Re-measure once with
+	// a fresh transfer before declaring the endpoint unusable: one bad draw
+	// should not rotate a working endpoint.
+	warpConfirmBytes   = connectCapBytes
 	warpConfirmTimeout = 15 * time.Second
+	// masqueColdProbeTimeout raises the per-source ceiling for the FIRST
+	// data-plane probe of a MASQUE session. Unlike WireGuard, whose handshake
+	// happens during WaitReady, mihomo dials CONNECT-IP lazily on the first
+	// request through the outbound, and that exchange is what the probe then
+	// races. Measured on this line against 162.159.198.1/2 (LAX, 279-333ms):
+	// first request 2.58-4.13s on a good run and 7.18s on a bad one, second
+	// request 0.71-3.04s. probeTimeout is 5s, so a cold but perfectly healthy
+	// endpoint times out — and cancelling that request aborts the very dial it
+	// was waiting for, so the 2s retry restarts the exchange from zero and
+	// times out again. That is how four working MASQUE candidates produced
+	// three "数据面验证失败" lines and a 90-second connect instead of one
+	// 5-second one. 9s clears the worst healthy draw measured (7.18s) without
+	// paying 12s per dead candidate.
+	masqueColdProbeTimeout = 9 * time.Second
+	// masqueColdProbeBudget is the whole-probe counterpart: it must leave room
+	// for one slow source plus a second opinion, or the per-source ceiling just
+	// gets clipped by the budget and changes nothing.
+	masqueColdProbeBudget = 12 * time.Second
 )
 
 // slowRelayError marks a relay that passed every data-plane check but measured
@@ -166,6 +247,7 @@ func runConnectCmd(ctx context.Context, opts options) error {
 }
 
 func runConnectInner(ctx context.Context, opts options) error {
+	chainUserProto = ""
 	// Only a user-initiated connect applies the downlink floor. A health
 	// repair calls startAndVerify directly and must never refuse a working
 	// tunnel just because the network is slow at that moment.
@@ -203,6 +285,11 @@ func runConnectInner(ctx context.Context, opts options) error {
 	// This has to branch before the account/scan work below — a subscription
 	// connect that registered a WARP device and swept the endpoint space was
 	// both a 1-2 minute detour and a lie about "订阅模式不使用 WARP".
+	if opts.subURL != "" {
+		if err := applySubscriptionURL(ctx, &opts); err != nil {
+			return err
+		}
+	}
 	if opts.connMode == "subscription" {
 		return runConnectSubscription(ctx, opts)
 	}
@@ -235,6 +322,12 @@ func runConnectInner(ctx context.Context, opts options) error {
 
 	// The user-facing protocol name every stage log below is stamped with.
 	userProto := opts.proto
+	// MASQUE H3 ports on the same Anycast IP show identical ping while per-port
+	// QoS differs by an order of magnitude; auto-enable speed ranking unless the
+	// environment explicitly forced ping-only selection.
+	if userProto == protoMASQUE && opts.through == "" && !strings.EqualFold(strings.TrimSpace(os.Getenv("WARP_ENDPOINT_RANK")), rankPing) {
+		opts.endpointRank = rankSpeed
+	}
 	// Chained connects render as their carrier (wwarp → wg/awg, masque-mm →
 	// masque), so the state file must be told which name to record; otherwise a
 	// MASQUE-in-MASQUE session would be saved as plain MASQUE H3 and come back
@@ -482,9 +575,9 @@ func runConnectInner(ctx context.Context, opts options) error {
 				fmt.Fprintln(os.Stderr, errPal.warn("系统代理设置被拦截: "+state.ProxyWarn))
 				fmt.Fprintln(os.Stderr, errPal.warn(fmt.Sprintf("请手动把系统/浏览器代理指向 127.0.0.1:%d，或将本程序加入安全软件白名单后重连", opts.mixedPort)))
 			}
-			if opts.tunMode {
-				fmt.Fprintln(os.Stderr, errPal.warn("TUN mode requires running with administrator rights"))
-			}
+			// Reaching here with tunMode means the core was already elevated
+			// (the gate at the top of every entry point refuses otherwise), so
+			// there is nothing to warn about.
 			// A CLI connect returns while its core keeps serving, so no process
 			// of ours is left to notice the moment the endpoint stops passing
 			// traffic - the "connected, nothing loads" state this whole file
@@ -558,11 +651,20 @@ func runConnectInner(ctx context.Context, opts options) error {
 // — is deliberately gone: on the networks V1 targets Psiphon cannot dial its own
 // servers directly, so a session without an underlay never establishes a tunnel.
 func runConnectPsiphon(ctx context.Context, opts options) error {
+	chainUserProto = ""
 	if opts.mixedPort == 0 {
 		opts.mixedPort = core.DefaultMixedPort
 	}
 	if opts.apiPort == 0 {
 		opts.apiPort = core.DefaultAPIPort
+	}
+	// Same gate as the plain WARP path: the tun adapter and its routes are
+	// created by the core, which inherits this process's (non-elevated) token.
+	// Without the check the session is built, verified and reported connected,
+	// and only then does mihomo fail to create the device — a driver error deep
+	// in the core log instead of the one sentence that explains it.
+	if opts.tunMode && !core.IsElevated() {
+		return fmt.Errorf("TUN 模式需要管理员权限：请以管理员身份重新运行本程序")
 	}
 	// V1 supports Psiphon only on a plain WG/AWG/MASQUE underlay, never on a
 	// chain — a WARP-in-WARP is two WARP devices and Psiphon's SOCKS has no
@@ -687,9 +789,9 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 			}
 			stageMsg(fmt.Sprintf("[%s] 连接成功（出口 = Psiphon）", label))
 			fmt.Fprintln(os.Stderr, errPal.ok(state.statusLine()))
-			if opts.tunMode {
-				fmt.Fprintln(os.Stderr, errPal.warn("TUN mode requires running with administrator rights"))
-			}
+			// Reaching here with tunMode means the core was already elevated
+			// (the gate at the top of every entry point refuses otherwise), so
+			// there is nothing to warn about.
 			// A CLI connect returns while both cores keep serving, so the session
 			// outlives this process and needs exactly one watcher. The guard is
 			// Psiphon-aware: it repairs a Psiphon session by restarting Psiphon,
@@ -729,11 +831,33 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 // relay — becomes the client's final egress. No external OpenVPN binary and no
 // sidecar SOCKS port: dialer-proxy chains the outbounds inside one core.
 func runConnectOpenVPN(ctx context.Context, opts options) error {
+	chainUserProto = ""
+	// The relay pick lives only in settings — there are no command-line flags
+	// for the region or the pin — so a `connect --openvpn` run that does not
+	// apply them silently ignores the node the user pinned in the picker and
+	// connects by ranking instead. That is the "I fixed a node and it used a
+	// different one" report, reproduced headless.
+	if s := loadSettings(); s.OpenVPNNode != "" || s.OpenVPNRegion != "" {
+		if opts.openvpnRegion == "" {
+			opts.openvpnRegion = s.OpenVPNRegion
+		}
+		if opts.openvpnNodePin == "" {
+			opts.openvpnNodePin = s.OpenVPNNode
+		}
+	}
 	if opts.mixedPort == 0 {
 		opts.mixedPort = core.DefaultMixedPort
 	}
 	if opts.apiPort == 0 {
 		opts.apiPort = core.DefaultAPIPort
+	}
+	// Same gate as the plain WARP path: the tun adapter and its routes are
+	// created by the core, which inherits this process's (non-elevated) token.
+	// Without the check the session is built, verified and reported connected,
+	// and only then does mihomo fail to create the device — a driver error deep
+	// in the core log instead of the one sentence that explains it.
+	if opts.tunMode && !core.IsElevated() {
+		return fmt.Errorf("TUN 模式需要管理员权限：请以管理员身份重新运行本程序")
 	}
 	// The relay rides the base protocol, so a nested base would need a third
 	// outbound for no benefit. Refuse it here, exactly like Psiphon does.
@@ -842,6 +966,11 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	if err != nil {
 		return fmt.Errorf("获取 VPN Gate 节点失败: %w", err)
 	}
+	// The pin outlives the list. VPN Gate rewrites its catalogue constantly, so
+	// a pinned address is often absent from the fetch that follows the pin —
+	// which used to be reported as "not in the list" and then quietly replaced
+	// by an automatic pick.
+	nodes = withPinnedRelay(nodes, opts.openvpnNodePin)
 	relays := vpnGateCandidates(ctx, nodes, opts.openvpnRegion, opts.openvpnNodePin, vpnGateConnectNodes)
 	// Reconnects should reuse the relay that last carried traffic instead of
 	// walking the class/latency ladder again. A manual pin always wins, and a
@@ -875,30 +1004,54 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	}
 	var pairs []ovpnPair
 	pinned := opts.openvpnNodePin != "" && len(relays) > 0 && relays[0].id() == opts.openvpnNodePin
+	if pinned {
+		// Self-heal the record: a pin that came from an older build (or from
+		// settings written by hand) has no stored node yet, and the next list
+		// refresh would drop it exactly like the report describes.
+		if _, ok := loadPinnedRelay(opts.openvpnNodePin); !ok {
+			savePinnedRelay(relays[0])
+		}
+	}
 	if opts.openvpnNodePin != "" && !pinned {
 		stageMsg(fmt.Sprintf("[%s] 固定节点 %s 不在当前 VPN Gate 列表中，本次按排序自动选点", label, opts.openvpnNodePin))
 	}
 	if pinned {
+		// A pin means "connect to THIS relay, or tell me you could not". Only
+		// the base endpoints vary — they are the carrier, not the exit, and the
+		// relay is reachable through any of them. Rotating to other relays after
+		// the pin failed is what made a pinned connect look ignored: the session
+		// landed on a different country's relay while the settings still showed
+		// the pin. The user's requirement is explicit: 固定哪个节点就用哪个节点.
+		//
+		// The one exception is a relay this core cannot dial at all. Failing in
+		// the first second with the reason beats spending five 44s attempts to
+		// report the same thing.
+		if proto := ovpnProtoOf(relays[0]); !openvpnTransportSupported(proto) {
+			return fmt.Errorf("connect failed: 固定节点 %s 的 OpenVPN 配置使用 UDP 传输，当前内核的 openvpn 出站只能在 TCP 上建链（3 个 UDP 节点实测全部无法握手）。请在节点列表里换一个 TCP 节点",
+				opts.openvpnNodePin)
+		}
 		for _, ce := range cands {
 			pairs = append(pairs, ovpnPair{ce: ce, idx: 0})
 		}
-		for i := 1; i < len(relays); i++ {
-			for _, ce := range cands {
-				pairs = append(pairs, ovpnPair{ce: ce, idx: i})
-			}
-		}
 	} else {
-		for _, ce := range cands {
-			for i := range relays {
-				pairs = append(pairs, ovpnPair{ce: ce, idx: i})
-			}
+		// Diagonal, not base-major. Each attempt advances both the base endpoint
+		// and the relay, so one bad relay costs a single attempt instead of one
+		// per base endpoint — and a bad base costs one instead of one per relay.
+		// Base-major spent every attempt of a run on the same residential relay
+		// while logging "switching relay", which is why the first OpenVPN
+		// connect burned two minutes: four combinations, one relay, four
+		// different bases, all of them 32s handshake timeouts.
+		n := len(cands) * len(relays)
+		for k := 0; k < n; k++ {
+			pairs = append(pairs, ovpnPair{ce: cands[k%len(cands)], idx: k % len(relays)})
 		}
 	}
-	// A pinned relay spends one attempt per base endpoint, so give the run two
-	// extra slots for the fallback relays instead of starving them.
+	// A hard pin has exactly one relay, so the attempt ceiling is "every base
+	// endpoint once" — the global cap would otherwise stop the run before the
+	// last carrier was tried.
 	maxAttempts := openvpnMaxAttempts
 	if pinned {
-		maxAttempts += 2
+		maxAttempts = len(pairs)
 	}
 	total := min(maxAttempts, len(pairs))
 
@@ -908,7 +1061,15 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	deadCE := map[string]bool{}
 	deadRelay := map[int]bool{}
 	baseChecked := map[string]bool{}
+	relayChecked := map[string]bool{}
+	relayReachable := false
 	pinGaveUp := false
+	// pathProven records that some candidate in this run answered definitively —
+	// it completed a handshake, or the relay rejected the credentials, or its
+	// port dialled through the carrier. Once that is true a relay that stays
+	// silent is dead rather than slow, so later candidates get the shorter
+	// handshake window instead of 32 more seconds each.
+	pathProven := false
 	{
 		for _, pr := range pairs {
 			if tried >= maxAttempts {
@@ -933,6 +1094,10 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 			opts.openvpnNode = &node
 			stageMsg(fmt.Sprintf("[%s] 基础端点 %s + 出口节点 %s（%s，组合 %d/%d）…",
 				label, ce.Endpoint, node.id(), node.CountryShort, tried, total))
+			opts.openvpnWarmupBudget = 0
+			if pathProven {
+				opts.openvpnWarmupBudget = openvpnProvenWarmupWindow
+			}
 			state, serr := startAndVerify(ctx, opts, ce, run, bin, cDir, label, nil)
 			if serr != nil {
 				if ctx.Err() != nil {
@@ -954,6 +1119,11 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 					// straight to the next relay: this is what turns a pinned
 					// node's rejection from a five-base, multi-minute walk into a
 					// two-second hand-off.
+					//
+					// It also proves the path: the carrier reached the relay and
+					// the relay answered, so any later relay that stays silent is
+					// dead rather than slow, and gets the shorter window.
+					pathProven = true
 					deadRelay[i] = true
 					lastErr = serr
 					markVPNGateFailed(node.id())
@@ -997,6 +1167,45 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 					}
 					stageMsg(fmt.Sprintf("[%s] 基础端点正常，问题在中继 %s，换下一个中继…", label, node.id()))
 				}
+				// A relay whose port cannot be reached at all is not a slow
+				// relay: it fails the handshake identically on every carrier, and
+				// the 32s window is the only thing hiding that. Prove
+				// reachability once per relay — after a failure, so a healthy
+				// connect never pays for it — and stop re-burning the window on
+				// an address that is simply gone.
+				if !relayChecked[node.id()] {
+					relayChecked[node.id()] = true
+					stageMsg(fmt.Sprintf("[%s] 自检中继 %s 的端口能否从底座拨通…", label, node.id()))
+					if rerr := probeRelayThroughCarrier(ctx, opts, ce, run, node.endpoint()); rerr != nil {
+						if ctx.Err() != nil {
+							return ctx.Err()
+						}
+						deadRelay[i] = true
+						lastErr = rerr
+						markVPNGateFailed(node.id())
+						if pinned {
+							stageMsg(fmt.Sprintf("[%s] %v —— 固定节点已下线，按你的固定选择停止", label, rerr))
+							return fmt.Errorf("connect failed: 固定节点 %s 从底座拨不通（%v）。这不是慢，是中继已下线，请在节点列表里换一个；固定设置仍保留",
+								node.id(), rerr)
+						}
+						stageMsg(fmt.Sprintf("[%s] %v，跳过该中继", label, rerr))
+						continue
+					}
+					stageMsg(fmt.Sprintf("[%s] 中继 %s 可拨通，失败在握手阶段，换下一个基础端点…", label, node.id()))
+					relayReachable = true
+					// The port dialled through the carrier, so the path works
+					// and later silent relays are dead rather than slow.
+					pathProven = true
+				}
+				if pinned && relayReachable && tried >= 2 {
+					// Two carriers were enough to prove the relay answers and the
+					// handshake still fails. The remaining carriers would repeat
+					// the same 37s attempt — a dead relay is dead on every
+					// carrier, and the user's pin says not to go looking for
+					// another one.
+					stageMsg(fmt.Sprintf("[%s] 中继可拨通但握手始终不成功，不再更换基础端点", label))
+					break
+				}
 			}
 			if serr == nil {
 				clearVPNGateFailure(node.id())
@@ -1020,9 +1229,9 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 						label, opts.openvpnRegion, node.CountryShort))
 				}
 				fmt.Fprintln(os.Stderr, errPal.ok(state.statusLine()))
-				if opts.tunMode {
-					fmt.Fprintln(os.Stderr, errPal.warn("TUN mode requires running with administrator rights"))
-				}
+				// Reaching here with tunMode means the process is already
+				// elevated (every entry point refuses otherwise), so there is
+				// nothing to warn about.
 				if !opts.noGuard {
 					ensureSessionGuard(state)
 				}
@@ -1044,10 +1253,11 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 				markVPNGateFailed(node.id())
 			}
 			if pinned && node.id() == opts.openvpnNodePin && !pinGaveUp && tried >= len(cands) {
-				// The user's pick has now failed on every base endpoint. Say so
-				// before rotating — a silent switch looks like the pin is ignored.
+				// The user's pick failed on every carrier. Under a hard pin there
+				// is no rotation to announce — the run ends here, and the error
+				// below says what to do about it.
 				pinGaveUp = true
-				stageMsg(fmt.Sprintf("[%s] 固定节点 %s 在 %d 个基础端点上都没握手成功，改试其他节点…",
+				stageMsg(fmt.Sprintf("[%s] 固定节点 %s 在 %d 个基础端点上都没握手成功",
 					label, node.id(), len(cands)))
 			}
 		}
@@ -1059,26 +1269,83 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 		opts.scanNow = true
 		return runConnectOpenVPN(ctx, opts)
 	}
+	if pinned {
+		// Say plainly that the pin was respected and nothing was swapped behind
+		// the user's back — that silence is what looked like the pin being
+		// ignored. The settings still hold the pick, so one tap switches it.
+		return fmt.Errorf("connect failed: 固定节点 %s 在 %d 个基础端点上都没连上（已按你的固定选择停止，没有换成别的节点）：%w",
+			opts.openvpnNodePin, len(cands), lastErr)
+	}
 	return fmt.Errorf("connect failed: OpenVPN 出口在 %d 个组合上均未通过验证: %w", tried, lastErr)
 }
 
-// warmupOpenVPN keeps triggering the chained openvpn outbound until it really
-// carries a request. mihomo's inbound gives up on a dial after 5s while the
-// outbound keeps its handshake alive for handshake-timeout seconds, so the
-// first requests through a fresh session are expected to fail; verifyTunnel
-// would otherwise see a dead-looking tunnel on a perfectly healthy relay.
-func warmupOpenVPN(ctx context.Context, mixedPort int, label string) error {
-	proxyURL := mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))
-	client := &http.Client{
-		Timeout: openvpnWarmupReqTimeout,
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(proxyURL),
-		},
+// proxyDelayMS asks the core to dial through one named outbound and report the
+// round-trip in milliseconds.
+//
+// This is the fix for "OpenVPN 连接要几分钟". The previous warm-up sent plain
+// HTTP through the mixed port, and mihomo's inbound aborts a dial after 5s no
+// matter what the outbound is doing. A cold VPN Gate relay needs 7-20s, so
+// every request died at 5s with an opaque 502, the retry started a fresh dial,
+// and the relay could never finish a handshake it was already most of the way
+// through. Six candidates × 32s of that is the 2-3 minute connect measured on
+// 1.1.55 (xehn.log: 03:11:03 → 03:13:22).
+//
+// /proxies/{name}/delay runs the outbound's OWN handshake with the timeout the
+// caller passes — it does not go through an inbound at all — so one call is
+// enough for the relay to link, and the answer is the real latency when it
+// does.
+func proxyDelayMS(ctx context.Context, apiPort int, name string, timeout time.Duration) (int, error) {
+	if apiPort == 0 {
+		return 0, fmt.Errorf("核心 API 端口未知")
 	}
-	// Plain HTTP on purpose: the exit only has to prove it forwards bytes, and
-	// a TLS handshake through a 1s-RTT relay adds time to every attempt.
-	target := "http://www.gstatic.com/generate_204"
-	deadline := time.Now().Add(openvpnWarmupWindow)
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	q := url.Values{}
+	q.Set("timeout", strconv.FormatInt(timeout.Milliseconds(), 10))
+	q.Set("url", "http://www.gstatic.com/generate_204")
+	u := fmt.Sprintf("http://127.0.0.1:%d/proxies/%s/delay?%s",
+		apiPort, url.PathEscape(name), q.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return 0, err
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var out struct {
+		Delay   int    `json:"delay"`
+		Message string `json:"message"`
+	}
+	if jerr := json.Unmarshal(body, &out); jerr != nil {
+		return 0, fmt.Errorf("核心返回无法解析: %s", strings.TrimSpace(string(body)))
+	}
+	if resp.StatusCode != http.StatusOK || out.Delay <= 0 {
+		msg := strings.TrimSpace(out.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(string(body))
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return 0, fmt.Errorf("%s", msg)
+	}
+	return out.Delay, nil
+}
+
+// warmupOpenVPN keeps triggering the chained openvpn outbound until it really
+// carries a request. A relay that cannot link within the window is a dead
+// candidate, not a slow one.
+func warmupOpenVPN(ctx context.Context, mixedPort, apiPort int, label string, window time.Duration) error {
+	_ = mixedPort // kept for callers/tests; the probe no longer dials the mixed port
+	if window <= 0 {
+		window = openvpnWarmupWindow
+	}
+	deadline := time.Now().Add(window)
 	started := time.Now()
 	attempts := 0
 	var lastErr error
@@ -1087,30 +1354,30 @@ func warmupOpenVPN(ctx context.Context, mixedPort int, label string) error {
 			return err
 		}
 		attempts++
-		resp, err := client.Get(target)
-		if err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusNoContent || (resp.StatusCode >= 200 && resp.StatusCode < 400) {
-				stageMsg(fmt.Sprintf("[%s] OpenVPN 中继握手完成（第 %d 次探测，%ds）", label, attempts, int(time.Since(started).Seconds())))
-				return nil
-			}
-			err = fmt.Errorf("HTTP %d", resp.StatusCode)
+		remain := time.Until(deadline)
+		if remain > openvpnWarmupProbeTimeout {
+			remain = openvpnWarmupProbeTimeout
+		}
+		ms, err := proxyDelayMS(ctx, apiPort, mihomoOpenVPNName, remain)
+		if err == nil && ms > 0 {
+			stageMsg(fmt.Sprintf("[%s] OpenVPN 中继握手完成（第 %d 次探测，%ds，%dms）",
+				label, attempts, int(time.Since(started).Seconds()), ms))
+			return nil
 		}
 		lastErr = err
-		if attempts%3 == 0 {
+		if attempts%2 == 0 {
 			stageMsg(fmt.Sprintf("[%s] OpenVPN 中继握手中…（%ds）", label, int(time.Since(started).Seconds())))
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("没有请求完成")
 	}
-	return fmt.Errorf("OpenVPN 中继握手超时（%s 内未建链）: %w", openvpnWarmupWindow, lastErr)
+	return fmt.Errorf("OpenVPN 中继握手超时（%s 内未建链）: %w", window, lastErr)
 }
 
 // watchOpenVPNLogs follows mihomo's log stream and reports a terminal relay
@@ -1242,27 +1509,55 @@ func connectPsiphonOn(ctx context.Context, opts options, ce cachedEndpoint, run 
 	return state, nil
 }
 
-// underlayProbeHost is a tiny, reliable HTTP endpoint: gstatic's generate_204
-// answers 204 with an empty body, so the status line alone is a full round-trip.
-const underlayProbeHost = "www.gstatic.com:80"
+// underlayProbeHost is an IP literal on purpose: the probe must not depend on
+// the tunnel's DNS while the tunnel is still warming up. Cloudflare's 1.1.1.1
+// answers HTTP on port 80 with a redirect, which is enough to prove a packet
+// made the round trip.
+const underlayProbeHost = "1.1.1.1:80"
 
-// probeUnderlaySocks proves the underlay actually carries data end to end: it
-// opens a SOCKS5 connection through the base protocol's dedicated localhost SOCKS
-// and requires a real HTTP response. A bare SOCKS CONNECT is NOT enough — for a
-// WireGuard-family outbound mihomo dials on the gVisor stack and can answer the
-// CONNECT before any packet has crossed the tunnel, so "connect succeeded" is a
-// false positive on exactly the dead underlay this check exists to catch.
+// probeUnderlaySocks proves the underlay carries data end to end. A cold
+// WireGuard/AWG tunnel drops the first trigger packet and needs a retry, so a
+// single attempt is not evidence of a dead endpoint: retry inside timeout.
 func probeUnderlaySocks(ctx context.Context, port int, timeout time.Duration) error {
 	if port <= 0 {
 		return fmt.Errorf("underlay socks 端口未知")
 	}
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			if lastErr != nil {
+				return fmt.Errorf("underlay 无响应（基础协议 outbound 未承载流量）: %w", lastErr)
+			}
+			return fmt.Errorf("underlay 无响应（基础协议 outbound 未承载流量）")
+		}
+		attempt := remaining
+		if attempt > 4*time.Second {
+			attempt = 4 * time.Second
+		}
+		err := probeUnderlayOnce(ctx, port, attempt)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+}
+
+func probeUnderlayOnce(ctx context.Context, port int, timeout time.Duration) error {
 	conn, err := socks5Dial(ctx, port, underlayProbeHost, timeout)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
-	if _, err := fmt.Fprintf(conn, "GET /generate_204 HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", underlayProbeHost); err != nil {
+	host, _, _ := net.SplitHostPort(underlayProbeHost)
+	if _, err := fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", host); err != nil {
 		return fmt.Errorf("underlay 写入失败: %w", err)
 	}
 	line, err := bufio.NewReader(conn).ReadString('\n')
@@ -1310,9 +1605,24 @@ func socks5Dial(ctx context.Context, socksPort int, addr string, timeout time.Du
 		conn.Close()
 		return nil, fmt.Errorf("underlay SOCKS 未接受无认证 (% x)", greeting[:])
 	}
-	// CONNECT host:port with ATYP=0x03 (domain name).
-	req := []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
-	req = append(req, host...)
+	// CONNECT host:port. IP literals use ATYP 0x01/0x04 so the probe never
+	// asks the tunnel's DNS to resolve an address it already has; names keep
+	// the original SOCKS5h behaviour.
+	var req []byte
+	if addr, aerr := netip.ParseAddr(host); aerr == nil {
+		if addr.Is4() {
+			req = []byte{0x05, 0x01, 0x00, 0x01}
+			a := addr.As4()
+			req = append(req, a[:]...)
+		} else {
+			req = []byte{0x05, 0x01, 0x00, 0x04}
+			a := addr.As16()
+			req = append(req, a[:]...)
+		}
+	} else {
+		req = []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
+		req = append(req, host...)
+	}
 	req = append(req, byte(port>>8), byte(port))
 	if _, err := conn.Write(req); err != nil {
 		conn.Close()
@@ -1375,6 +1685,50 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	// additive globals only if this core parses them, and fall back to the
 	// shipped gvisor/bbr when a chosen ip-stack/cc override is unsupported.
 	resolveTuning(&opts, bin, cDir)
+	// Bypass mainland is the one preset that needs geodata to parse. A file
+	// that passes the size floor but was truncated (an interrupted download, a
+	// half-written copy) makes mihomo exit with "invalid wire-format data"
+	// before the TUN adapter is ever created. Catch it here with a message the
+	// user can act on, instead of letting the core die and reporting "not
+	// ready".
+	if opts.proxyMode == modeBypass {
+		if err := core.GeoDataValidCached(cDir); err != nil {
+			return clientState{}, fmt.Errorf("「绕过大陆」需要的 Geo 数据损坏：%w。请在设置页重新选择「绕过大陆」以下载修复", err)
+		}
+	}
+	if opts.tunMode && opts.tunDevice == "" {
+		// The stable name maps to one wintun device that sessions reuse. A
+		// crash leaves that device behind as a phantom node, and the next
+		// CreateAdapter on the same name fails with 0xC0000035 — the very
+		// collision that made older builds mint a new name per connect and
+		// accumulate adapters. Clear the orphan first, then reuse the name.
+		opts.tunDevice = newTunDeviceName()
+		if core.IsElevated() {
+			if n, err := core.CleanStaleWintun(); err != nil {
+				// Removal can legitimately fail; the tunnel attempt below is
+				// what decides whether it actually matters.
+				log.Printf("[connect] tun cleanup before connect: removed %d, still failing: %v", n, err)
+			} else if n > 0 {
+				log.Printf("[connect] tun cleanup before connect: removed %d stale adapter(s), reusing %q", n, opts.tunDevice)
+			}
+		}
+	}
+	stageMsg(fmt.Sprintf("[%s] 分流预设=%s，TUN=%v device=%s", label, opts.proxyMode, opts.tunMode, opts.tunDevice))
+	// The panel is in-memory; this line is what makes a later "分流没生效"
+	// report answerable from xehn.log instead of guesswork. dns= records which
+	// resolver answers which half: "split" means mainland names go to a
+	// domestic resolver and everything else leaves through the exit, so a
+	// "domestic sites are slow" report can be checked against the actual mode
+	// instead of the settings page.
+	dnsMode := "single"
+	if opts.proxyMode == modeBypass && geoDataReady() {
+		cn := "none"
+		if list := domesticDNSList(opts); len(list) > 0 {
+			cn = list[0]
+		}
+		dnsMode = fmt.Sprintf("split(cn=%s intl=%s#%s)", cn, foreignDoH(opts, ""), dnsEgressGroup(opts))
+	}
+	log.Printf("[connect] preset=%s tun=%v device=%s dns=%s", opts.proxyMode, opts.tunMode, opts.tunDevice, dnsMode)
 	configYAML, err := renderClientConfig(opts, ce, run)
 	if err != nil {
 		return clientState{}, err
@@ -1436,7 +1790,15 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	// repeated requests before verifyTunnel judges it. A relay that cannot link
 	// within the window is a dead candidate, not a slow one.
 	if opts.openvpnMode {
-		stageMsg(fmt.Sprintf("[%s] 预热 OpenVPN 中继（握手窗口 %s）…", label, openvpnWarmupWindow))
+		// The window shrinks once this run has proof that the path works: a
+		// relay that stays silent after another one answered is dead, and the
+		// full window would only make the connect look slow. See
+		// openvpnProvenWarmupWindow.
+		warmWindow := openvpnWarmupWindow
+		if opts.openvpnWarmupBudget > 0 && opts.openvpnWarmupBudget < warmWindow {
+			warmWindow = opts.openvpnWarmupBudget
+		}
+		stageMsg(fmt.Sprintf("[%s] 预热 OpenVPN 中继（握手窗口 %s）…", label, warmWindow))
 		warmCtx, cancelWarm := context.WithCancel(ctx)
 		// Both select arms return or continue past this block; without a defer
 		// the watcher's context stayed live on the success path (and on the
@@ -1444,7 +1806,7 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		defer cancelWarm()
 		fatalCh, stopWatch := watchOpenVPNLogs(warmCtx, opts.apiPort)
 		warmDone := make(chan error, 1)
-		go func() { warmDone <- warmupOpenVPN(warmCtx, opts.mixedPort, label) }()
+		go func() { warmDone <- warmupOpenVPN(warmCtx, opts.mixedPort, opts.apiPort, label, warmWindow) }()
 		select {
 		case werr := <-warmDone:
 			stopWatch()
@@ -1484,7 +1846,12 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		rememberVPNGateSpeed(opts.openvpnNode.id(), bps)
 		stageMsg(fmt.Sprintf("[%s] 出口实测速度 ≈ %d KB/s", label, bps/1024))
 		// A pinned relay is the user's choice: report its speed, never rotate
-		// away from it on speed alone.
+		// away from it on speed alone. Say why it is slow when it is, though —
+		// otherwise "为什么这么慢" has no answer in the log.
+		if opts.openvpnNodePin != "" && bps < openvpnMinBps {
+			stageMsg(fmt.Sprintf("[%s] 固定节点偏慢（≈%d KB/s，低于 %d KB/s）；取消固定可自动选更快的出口",
+				label, bps/1024, openvpnMinBps/1024))
+		}
 		if opts.openvpnSpeedGate && opts.openvpnNodePin == "" && bps < openvpnMinBps {
 			if !opts.openvpnAcceptSlow {
 				_ = c.Stop()
@@ -1589,6 +1956,7 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	// this egress (CN nodes 403 speed.cloudflare.com): the round-trip itself
 	// proved the tunnel. The status loop keeps filling the fields in live.
 	state.ExitIP = probe.ExitIP
+	state.ExitIPv6 = probe.ExitIPv6
 	if probe.Country != "" {
 		state.Country = probe.Country
 	}
@@ -1634,6 +2002,16 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		} else if raw, err := json.Marshal(snap); err == nil {
 			state.ProxySnap = raw
 		}
+	}
+	// TUN leaves WinINET alone, but the machine still has a second resolver: the
+	// router's. Windows asks both and keeps the first answer, and a LAN resolver
+	// a few milliseconds away always beats a DoH round trip through the exit —
+	// which is the leak a DNS test reports, and why domestic resolvers in the
+	// config did not fix it. Pointing the physical adapters at a public address
+	// puts their queries on the default route, where the tunnel answers them.
+	if opts.tunMode && dnsLeakProtected(opts) {
+		guardHostDNS(opts.tunDevice)
+		stageMsg(fmt.Sprintf("[%s] DNS 守护：%s", label, dnsGuardSummary()))
 	}
 	return state, nil
 }
@@ -1795,6 +2173,7 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 			ports = append(ports, s.MixedPort)
 		}
 		clearProxyIfOurs(ports...)
+		restoreHostDNS()
 		return err
 	}
 	cDir, err := coreDir()
@@ -1821,6 +2200,10 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 	// settings. Restoring before the process kills means a wedged kill (or the
 	// caller's timeout) cannot strand it.
 	restoreHostProxy(state)
+	// The resolver guard goes back with the proxy, before the core is killed:
+	// leaving the adapters pointed at a tunnel that is about to disappear is the
+	// "no internet after quitting" report.
+	restoreHostDNS()
 
 	if state.CorePID > 0 {
 		// The core was started by an earlier connect (CLI: a different process,
@@ -1832,6 +2215,15 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 		}
 	} else if err := c.Stop(); err != nil {
 		fmt.Fprintln(os.Stderr, errPal.warn("stop core: "+err.Error()))
+	}
+	// The recorded pid is only ONE core. Every connect retry, every health
+	// repair and every OpenVPN/latency probe starts its own, and a session that
+	// went through several of those leaves the earlier ones running — the
+	// "tray exit left a dozen mihomo processes" report. They are all the same
+	// image in the same core directory, and KillStaleCores re-checks each image
+	// path before touching it, so this cannot reach another program's mihomo.
+	if n := core.KillStaleCores(bin); n > 0 {
+		fmt.Fprintln(os.Stderr, errPal.ok(fmt.Sprintf("cleaned up %d stray core process(es)", n)))
 	}
 	// Stop the external Psiphon process before restoring the host proxy, so no
 	// traffic is left pointing at a dead localhost SOCKS listener.
@@ -1859,6 +2251,11 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 	state.OpenVPNRegion = ""
 	state.OpenVPNNode = nil
 	_ = saveState(state)
+	// The core is stopped, so nothing holds the tunnel adapter open any more.
+	// Closing a wintun handle leaves the device installed (measured), so
+	// without this the disconnect still adds one 本地连接 N to Network
+	// Connections. Must come after the kill, never before.
+	reapOwnTunAdapters()
 	fmt.Fprintln(os.Stderr, errPal.ok("disconnected"))
 	return nil
 }
@@ -1880,8 +2277,11 @@ func runStatusCmd(ctx context.Context, opts options) error {
 		// guard is gone (killed, crashed, its claim stale), a successor starts
 		// here. No-op when the session already has an owner.
 		ensureSessionGuard(state)
-		if probe, perr := fetchExitProbe(state.MixedPort); perr == nil {
+		if probe, perr := fetchSessionProbe(state.MixedPort, state.Family); perr == nil {
 			state.ExitIP = probe.ExitIP
+			if probe.ExitIPv6 != "" {
+				state.ExitIPv6 = probe.ExitIPv6
+			}
 			if probe.Country != "" {
 				state.Country = probe.Country
 			}
@@ -1918,6 +2318,7 @@ func runStatusCmd(ctx context.Context, opts options) error {
 			{"endpoint", state.Endpoint},
 			{"relay", relayRow(state)},
 			{"exit IP", state.ExitIP},
+			{"exit IPv6", distinctExitIPv6(state)},
 			{"country", state.Country},
 			{"colo", state.Colo},
 			{"node city", state.NodeCity},
@@ -1933,6 +2334,119 @@ func runStatusCmd(ctx context.Context, opts options) error {
 			}
 			fmt.Fprintf(os.Stdout, "  %-18s %s\n", r[0], r[1])
 		}
+	}
+	return nil
+}
+
+// runFixTunCmd removes the wintun adapters that crashed TUN sessions left
+// behind.
+//
+// Why they pile up: sing-tun derives the device GUID from the adapter name by
+// MD5, so reusing a name after a crash collides with the phantom node the crash
+// left in the registry. newTunDeviceName() dodges that by minting a fresh
+// XEHN-xxxxxx per connect — which means every crash permanently leaves one
+// adapter nobody will ever open again. Nothing removed them, so they accumulate
+// as 本地连接 N in Network Connections until the list is unusable.
+//
+// Two safety rules, both deliberate:
+//
+//   - Never touch the machine while a session is up. `pnputil /remove-device`
+//     on a device the live core holds open rips the interface out from under
+//     it mid-session; the core then logs "Start TUN listening error" and keeps
+//     serving a mixed port that routes nothing.
+//   - List first, delete only with -y. This is a destructive machine-wide edit
+//     and the user should see what is about to go.
+func runFixTunCmd(ctx context.Context, opts options) error {
+	// fix-tun is normally started through a UAC prompt, which gives it a fresh
+	// console that closes the moment it exits — so whatever it printed is gone
+	// by the time the user looks. Mirror the whole report into the log file the
+	// client already owns, so the run can be checked after the fact.
+	var report strings.Builder
+	say := func(format string, a ...any) {
+		line := fmt.Sprintf(format, a...)
+		fmt.Fprintln(os.Stdout, line)
+		report.WriteString(line + "\n")
+	}
+	defer func() {
+		if home, herr := appDir(); herr == nil {
+			_ = os.WriteFile(filepath.Join(home, "tun-cleanup.log"),
+				[]byte(report.String()), 0o644)
+		}
+	}()
+
+	if st, err := loadState(); err == nil && st.Connected {
+		return fmt.Errorf("会话正在运行，请先断开再清理网卡（正在使用的网卡不能被删除）")
+	}
+	if !core.IsElevated() {
+		return fmt.Errorf("清理网卡需要管理员权限：请以管理员身份重新运行本程序")
+	}
+
+	adapters, err := core.WintunAdapters()
+	if err != nil {
+		return fmt.Errorf("枚举 wintun 设备失败: %w", err)
+	}
+	if len(adapters) == 0 {
+		say("没有残留的 wintun 网卡，无需清理")
+		return nil
+	}
+
+	// Split into three buckets instead of one list, because they lead to
+	// different outcomes and the user is looking at a console that will vanish
+	// in a second. "Every branch that changes what the user sees gets a line"
+	// is the rule; a bare total would leave the skipped ones unexplained.
+	var ours, live, foreign []core.WintunAdapter
+	for _, a := range adapters {
+		switch {
+		case a.Started:
+			live = append(live, a)
+		case a.Ours():
+			ours = append(ours, a)
+		default:
+			foreign = append(foreign, a)
+		}
+	}
+
+	say("发现 %d 个 wintun 设备：\n", len(adapters))
+	if len(ours) > 0 {
+		say("可清理的残留网卡（%d 个，本程序崩溃遗留）：", len(ours))
+		for _, a := range ours {
+			say("  %-22s %s", a.Description, a.InstanceID)
+		}
+	}
+	if len(live) > 0 {
+		say("正在使用中，跳过（%d 个）：", len(live))
+		for _, a := range live {
+			say("  %-22s %s", a.Description, a.InstanceID)
+		}
+	}
+	if len(foreign) > 0 {
+		say("其它软件的网卡，不动（%d 个）：", len(foreign))
+		for _, a := range foreign {
+			say("  %-22s %s", a.Description, a.InstanceID)
+		}
+	}
+	say("")
+	say("注：只删除本程序（XEHN-*）遗留且未连接的网卡；其它 VPN 的网卡即使断着也保留。")
+
+	if len(ours) == 0 {
+		say("\n没有需要清理的网卡")
+		return nil
+	}
+
+	if !opts.fixTunYes {
+		say("\n以上仅为列出结果，未删除任何内容。")
+		say("确认要删除请加 -y：xehn fix-tun -y")
+		say("（删除后这些 本地连接 N 会从「网络连接」里消失，不影响任何正在使用的网络）")
+		return nil
+	}
+
+	removed, firstErr := core.CleanStaleWintun()
+	say("\n已删除 %d / %d 个可清理网卡", removed, len(ours))
+	if firstErr != nil {
+		return fmt.Errorf("部分设备删除失败（通常是仍被占用）: %w", firstErr)
+	}
+	if removed > 0 {
+		say("清理完成：残留网卡已移除")
 	}
 	return nil
 }

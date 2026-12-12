@@ -196,19 +196,25 @@ const settingsName = "settings.json"
 
 func defaultSettings() clientSettings {
 	return clientSettings{
-		Theme:       themeLight,
-		Lang:        langZH,
-		Proto:       protoAWG,
-		OuterProto:  protoWG,
-		InnerProto:  protoWG,
-		AutoRepair:  true,
-		MixedPort:   core.DefaultMixedPort,
-		APIPort:     core.DefaultAPIPort,
-		CaptureMode: captureProxy,
-		IPFamily:    famV4,
-		TimeoutSec:  2,
-		DNSLeak:     true,
-		ProxyMode:   modeCustom,
+		Theme:        themeLight,
+		Lang:         langZH,
+		Proto:        protoAWG,
+		OuterProto:   protoWG,
+		InnerProto:   protoWG,
+		AutoRepair:   true,
+		MixedPort:    core.DefaultMixedPort,
+		APIPort:      core.DefaultAPIPort,
+		CaptureMode:  captureProxy,
+		IPFamily:     famV4,
+		TimeoutSec:   2,
+		DNSLeak:      true,
+		// Global by default. The shipped rule set is the one that sends every
+		// domain through the exit; 自定义 was the default before and it silently
+		// ran on whatever the rule editor happened to contain, which on a fresh
+		// install is "everything direct" — a first connect that looks broken
+		// because nothing is being proxied.
+		ProxyMode:    modeGlobal,
+		EndpointRank: rankSpeed,
 	}
 }
 
@@ -423,9 +429,12 @@ func (s *clientSettings) normalize() {
 	switch s.ProxyMode {
 	case modeBypass, modeBlacklist, modeGlobal, modeDirect, modeCustom:
 	case legacyModeRule:
+		// "rule" was the old on-disk name for 自定义. The user chose it, so it
+		// stays 自定义 — only an unknown or empty value falls back to the
+		// shipped default.
 		s.ProxyMode = modeCustom
 	default:
-		s.ProxyMode = modeCustom
+		s.ProxyMode = modeGlobal
 	}
 	// Internalized choices: the settings page no longer exposes these, so the
 	// shipped defaults are forced on every load and save. A hand-edited file
@@ -579,9 +588,18 @@ func (s clientSettings) apply(o *options) {
 	if s.APIPort > 0 {
 		o.apiPort = s.APIPort
 	}
-	o.allowLan = s.AllowLan
-	// Only a complete pair becomes an authentication entry; normalize already
-	// cleared half-filled ones.
+	// LAN sharing has three states, and the middle one used to be a hole.
+	//
+	//   - both fields empty  → open proxy, which the settings page states
+	//     outright ("留空表示不验证，局域网内任何人都能用"). The user chose it.
+	//   - exactly one filled → the user clearly meant to require a password.
+	//     Rendering an OPEN proxy here is the opposite of what they asked for,
+	//     and it is silent: the hint says the pair "won't take effect", which
+	//     reads as "LAN sharing is off" rather than "your proxy is unauthenticated".
+	//     Treat it as off so a half-typed password can never publish the tunnel.
+	//   - both filled        → authenticated, as configured.
+	halfFilled := (s.LanUser == "") != (s.LanPass == "")
+	o.allowLan = s.AllowLan && !halfFilled
 	if s.AllowLan && s.LanUser != "" && s.LanPass != "" {
 		o.lanAuth = s.LanUser + ":" + s.LanPass
 	}

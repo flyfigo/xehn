@@ -38,13 +38,27 @@ const (
 	// VPN Gate nodes churn fast, but re-fetching on every dropdown open would
 	// hammer the API for a list that is only minutes stale.
 	vpnGateCacheTTL = 3 * time.Hour
-	// vpnGateMaxNodes caps the cached pool: the API can return hundreds of
-	// entries, most of them dead, and the cache file is read on UI paths.
-	vpnGateMaxNodes = 200
+	// vpnGateMaxNodes caps one snapshot: the API can return hundreds of
+	// entries, and the cache file is read on UI paths.
+	//
+	// 300, not 200: the API is the authority on how many relays exist right now,
+	// and a cap below what it returns silently deletes live relays before the
+	// picker ever sees them. Measured 2026-12-10 the API returned 99, so this is
+	// headroom, not a filter. 300 relays is ~3 MB of profiles.
+	vpnGateMaxNodes = 300
+	// vpnGateParseCap bounds one snapshot at parse time. It must sit well above
+	// vpnGateMaxNodes so the size cap is applied to an ordered list (capVPNGatePool)
+	// rather than to whatever the CSV happened to list first.
+	vpnGateParseCap = 600
 	// vpnGateConnectNodes is the candidate cap handed to one connect, matching
 	// the phone client's OPENVPN_CANDIDATE_CAP. The attempt cap is smaller; the
 	// 10-minute failure memory moves later retries down this list.
 	vpnGateConnectNodes = 24
+	// vpnGateSubFronts caps how many subscription nodes carry the list fetch at
+	// once. Each one is a throwaway core, so this is a memory/parallelism
+	// trade-off rather than a correctness limit: three covers "the active node
+	// is slow or dead" without stacking up processes on a small machine.
+	vpnGateSubFronts = 3
 	// vpnGateFetchTimeout bounds the direct fetch; the WARP fallback has its
 	// own, longer budget because a handshake and a TLS round-trip ride on it.
 	//
@@ -52,6 +66,24 @@ const (
 	// DNS poison) and every extra second is pure wait before the fallback that
 	// actually works. A reachable network answers well inside this window.
 	vpnGateFetchTimeout = 6 * time.Second
+	// vpnGateProxyFetchTimeout bounds a fetch that rides a proxy instead of the
+	// host's own line, and it has to cover name resolution as well as transfer.
+	//
+	// Measured 1.1.61 against the live API through a subscription node:
+	//
+	//	payload            1,280,260 bytes (the server ignores Accept-Encoding,
+	//	                   so there is no gzip to ask for)
+	//	throughput         162 KB/s best case, 50 KB/s worst — 7.7s to 25.3s
+	//	name resolution    2.5s (two DoH servers, each dialled through the node)
+	//
+	// The old 6s budget could never cover that, and the failure was silent: the
+	// pool simply never refreshed in subscription mode. 25s is the worst case
+	// measured; the race normally returns as soon as a faster front finishes.
+	vpnGateProxyFetchTimeout = 25 * time.Second
+	// vpnGateEnrichTimeout caps the ip-api batch lookups that follow the
+	// transfer. They only add the residential/datacenter class used as a sort
+	// tie-break, so they get a small fixed slice rather than whatever is left.
+	vpnGateEnrichTimeout = 3 * time.Second
 	// vpnGateProbeJobs / vpnGateProbeTimeout match the Android client: eight
 	// concurrent TCP probes, three seconds each. Only TCP profiles are probed;
 	// a UDP node keeps the API's self-reported ping.
@@ -114,6 +146,10 @@ type vpnGateNode struct {
 	// ProbeErr is the short reason a row failed (端口不可达 / 握手超时 / 下载中断).
 	// A bare 「失败」 left the user unable to tell a dead relay from a slow one.
 	ProbeErr string `json:"-"`
+	// SeenAt is when this relay last appeared in a fresh fetch. It is persisted
+	// so the merged pool can age out relays that stopped showing up; a node that
+	// is only ever carried over does not get its age refreshed.
+	SeenAt *time.Time `json:"seen_at,omitempty"`
 }
 
 func (n vpnGateNode) endpoint() string { return net.JoinHostPort(n.IP, strconv.Itoa(n.Port)) }
@@ -122,6 +158,18 @@ func (n vpnGateNode) endpoint() string { return net.JoinHostPort(n.IP, strconv.I
 // country-ip-port shape the Android client uses.
 func (n vpnGateNode) id() string {
 	return strings.ToLower(n.CountryShort) + "-" + n.IP + "-" + strconv.Itoa(n.Port)
+}
+
+// dedupeKey is the pool-identity key: IP + transport + port.
+//
+// Deliberately not id(): id() carries the country code, so the same relay
+// re-labelled (VPN Gate's country column follows the volunteer's own claim and
+// does change) would enter the union twice, and the pool would show the same
+// server as two rows. The port is part of the key because one volunteer often
+// serves both TCP 443 and UDP 1194; keying on IP alone would collapse them and
+// throw away the second transport.
+func (n vpnGateNode) dedupeKey() string {
+	return n.IP + "|" + n.transport() + "|" + strconv.Itoa(n.Port)
 }
 
 // classKey is the class the picker groups and numbers by, and it only ever
@@ -146,6 +194,24 @@ func (n vpnGateNode) classTag() string {
 		return tr("机房")
 	}
 	return tr("家宽")
+}
+
+// transport is the protocol this relay's profile dials, as the picker shows it.
+//
+// It is not cosmetic: VPN Gate ships both, and they behave differently in
+// exactly the situation where a picker helps — udp relays are generally faster
+// but are the first thing a throttling middlebox drops, while tcp/443 gets
+// through. A user whose connection dies needs to see which one they picked, and
+// until this field existed the only way to tell was to open the raw profile.
+//
+// Unknown or empty collapses to tcp because that is what parseOVPNProfile
+// assumes for a profile with no proto field (see vpngate.go:560): reporting
+// "udp" from a guess would be worse than reporting the default it will dial.
+func (n vpnGateNode) transport() string {
+	if strings.EqualFold(strings.TrimSpace(n.Proto), "udp") {
+		return "udp"
+	}
+	return "tcp"
 }
 
 // classRank is the display order: the residential block first, the datacenter
@@ -623,6 +689,102 @@ func saveVPNGateCache(nodes []vpnGateNode) {
 	_ = os.WriteFile(p, raw, 0o600)
 }
 
+// capVPNGatePool is the last step before a snapshot is saved and shown: stamp
+// when it was taken, order it, and bound its size.
+//
+// The pool is a snapshot, never an accumulation. VPN Gate's list is live —
+// volunteers join and leave continuously, and the API returns the whole current
+// list (measured 2026-12-10: 99 relays / 10 countries, identical to the website
+// table). So a relay that is absent from this fetch may already be offline;
+// carrying it forward from an earlier fetch would put dead exits in front of the
+// user and make "刷新" mean nothing. What a refresh must always deliver is
+// exactly what the API says right now.
+func capVPNGatePool(nodes []vpnGateNode) []vpnGateNode {
+	now := time.Now()
+	for i := range nodes {
+		t := now
+		nodes[i].SeenAt = &t
+	}
+	sortVPNGateNodesByLatency(nodes)
+	if len(nodes) > vpnGateMaxNodes {
+		nodes = nodes[:vpnGateMaxNodes]
+	}
+	return nodes
+}
+
+// richerVPNGateNode merges two descriptions of the same relay. The copy that
+// arrived first keeps its identity and position; every field it is missing (or
+// that the other source measured better) is filled in. This matters because the
+// same volunteer is reported by several API mirrors with different freshness,
+// and picking the wrong copy would drop a valid country, score or profile.
+func richerVPNGateNode(a, b vpnGateNode) vpnGateNode {
+	out := a
+	if out.CountryLong == "" {
+		out.CountryLong = b.CountryLong
+	}
+	if out.CountryShort == "" {
+		out.CountryShort = b.CountryShort
+	}
+	if out.Operator == "" {
+		out.Operator = b.Operator
+	}
+	if out.Profile == "" {
+		out.Profile = b.Profile
+	}
+	if out.Class == "" {
+		out.Class = b.Class
+	}
+	if b.Score > out.Score {
+		out.Score = b.Score
+	}
+	if b.Speed > out.Speed {
+		out.Speed = b.Speed
+	}
+	if out.PingMS <= 0 && b.PingMS > 0 {
+		out.PingMS = b.PingMS
+	}
+	if b.Sessions > out.Sessions {
+		out.Sessions = b.Sessions
+	}
+	if out.LatencyMS <= 0 && b.LatencyMS > 0 {
+		out.LatencyMS = b.LatencyMS
+	}
+	if b.MeasuredBps > out.MeasuredBps {
+		out.MeasuredBps = b.MeasuredBps
+	}
+	if out.SeenAt == nil {
+		out.SeenAt = b.SeenAt
+	}
+	return out
+}
+
+// unionVPNGateNodes folds several snapshots into one list keyed by dedupeKey.
+// Order is preserved (first list first), so a caller can put its preferred
+// source in front and keep that source's ordering.
+func unionVPNGateNodes(lists ...[]vpnGateNode) []vpnGateNode {
+	total := 0
+	for _, l := range lists {
+		total += len(l)
+	}
+	if total == 0 {
+		return nil
+	}
+	out := make([]vpnGateNode, 0, total)
+	idx := make(map[string]int, total)
+	for _, l := range lists {
+		for _, n := range l {
+			k := n.dedupeKey()
+			if i, ok := idx[k]; ok {
+				out[i] = richerVPNGateNode(out[i], n)
+				continue
+			}
+			idx[k] = len(out)
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 // vpnGateUnderlayFile is the last endpoint that carried a successful WARP
 // fetch. It is deliberately independent of the scan cache's TTL: VPN Gate is
 // blocked on exactly the networks where a fetch matters, and reusing a known
@@ -683,18 +845,24 @@ func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun
 	}
 	var fresh []vpnGateNode
 	var err error
-	raw, derr := fetchVPNGateDirect(ctx)
-	if derr == nil {
-		fresh = parseVPNGateCSV(raw)
-		if len(fresh) > 0 {
-			// Classify before the latency probe so the connect ordering knows
-			// which relays are residential. Enrichment failure is non-fatal.
-			enrichCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			_, _ = enrichVPNGateClasses(enrichCtx, &http.Client{Timeout: 15 * time.Second}, fresh)
-			cancel()
-		} else {
-			derr = fmt.Errorf("VPN Gate 节点列表为空")
-		}
+	// Cloud pool and the direct API run in parallel. The connect path is where
+	// the serial chain hurt most: on a blocked network the direct attempt could
+	// only ever burn its full timeout before the WARP fallback started, and the
+	// cloud file needs no tunnel at all.
+	fresh, _, rerrs := raceVPNGateRoutes(ctx, []vpnGateRoute{
+		vpnGateCloudRoute(),
+		vpnGateCSVRoute("直连", fetchVPNGateDirect),
+	}, vpnGateRaceGrace, nil)
+	derr := error(nil)
+	if len(rerrs) > 0 {
+		derr = rerrs[0]
+	}
+	if len(fresh) > 0 {
+		// Classify before the latency probe so the connect ordering knows
+		// which relays are residential. Enrichment failure is non-fatal.
+		enrichCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		_, _ = enrichVPNGateClasses(enrichCtx, &http.Client{Timeout: 15 * time.Second}, fresh)
+		cancel()
 	}
 	if len(fresh) == 0 {
 		err = derr
@@ -719,6 +887,8 @@ func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun
 		}
 		return nil, err
 	}
+	// Replace, never accumulate: this is a snapshot of a live list.
+	fresh = capVPNGatePool(fresh)
 	saveVPNGateCache(fresh)
 	return fresh, nil
 }
@@ -750,14 +920,14 @@ func fetchVPNGateDirect(ctx context.Context) ([]byte, error) {
 // that block vpngate.net directly, the just-verified tunnel is already the
 // working route and no in-process netstack has to be built.
 func fetchVPNGateViaProxy(ctx context.Context, mixedPort int) ([]byte, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, vpnGateFetchTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, vpnGateProxyFetchTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, vpnGateAPIURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "xehn/"+shortVersion())
-	client := vpnGateProxyClient(mixedPort, vpnGateFetchTimeout)
+	client := vpnGateProxyClient(mixedPort, vpnGateProxyFetchTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -1015,7 +1185,7 @@ func parseVPNGateCSV(raw []byte) []vpnGateNode {
 			Class:        class,
 			Profile:      string(prof),
 		})
-		if len(out) >= vpnGateMaxNodes {
+		if len(out) >= vpnGateParseCap {
 			break
 		}
 	}
@@ -1235,10 +1405,55 @@ func vpnGateCandidates(ctx context.Context, nodes []vpnGateNode, region, pin str
 			stageMsg(fmt.Sprintf("固定节点 %s 在 %s 内失败过，仍按你的固定选择优先尝试", pinNode.id(), vpnGateFailTTL))
 		}
 	}
+	// A relay whose profile asks for UDP transport cannot be dialled by this
+	// core at all (see openvpnTransportSupported), so it must never take a slot
+	// ahead of a TCP relay: each attempt on one costs a full 32s handshake
+	// window and always fails. Demoted, not dropped — a future core that can
+	// carry UDP should still find them at the end of the list.
+	pinID := ""
+	if pinNode != nil {
+		pinID = pinNode.id()
+	}
+	ordered = demoteUDPRelays(ordered, pinID)
 	if max > 0 && len(ordered) > max {
 		ordered = ordered[:max]
 	}
 	return ordered
+}
+
+// demoteUDPRelays moves relays with a UDP OpenVPN profile behind every TCP one,
+// preserving the order inside each group. A node whose id matches pin keeps its
+// position: it is an explicit user choice, and the connect reports it directly
+// instead of quietly connecting somewhere else.
+func demoteUDPRelays(nodes []vpnGateNode, pin string) []vpnGateNode {
+	var tcp, udp []vpnGateNode
+	for _, n := range nodes {
+		if openvpnTransportSupported(ovpnProtoOf(n)) || (pin != "" && n.id() == pin) {
+			tcp = append(tcp, n)
+		} else {
+			udp = append(udp, n)
+		}
+	}
+	if len(udp) == 0 {
+		return nodes
+	}
+	return append(tcp, udp...)
+}
+
+// ovpnProtoOf reads the transport out of a relay's .ovpn profile without
+// parsing the whole thing: the directive is a single line, and the profile is
+// megabytes of certificates we do not need to decode here.
+func ovpnProtoOf(n vpnGateNode) string {
+	for _, line := range strings.Split(n.Profile, "\n") {
+		line = strings.TrimSpace(line)
+		if len(line) < 5 || line[0] == '#' {
+			continue
+		}
+		if f := strings.Fields(line); len(f) >= 2 && strings.EqualFold(f[0], "proto") {
+			return strings.ToLower(f[1])
+		}
+	}
+	return "tcp"
 }
 
 // hasCountry reports whether the list still has a relay in cc.
@@ -1622,10 +1837,43 @@ func measureVPNGateLatency(ctx context.Context, nodes []vpnGateNode) {
 	})
 }
 
+// vpnGatePortTier ranks a relay by how likely its port survives a hostile
+// network. Lower is better and it is only ever a tie-break inside one quality
+// tier — a relay this client has measured fast stays in front of an unmeasured
+// 443 relay, because a real measurement beats a guess about the port.
+//
+// The ranking exists because the pool is dominated by random high ports
+// (15823, 1730, 1246 …). On a network that throttles or blocks by port, those
+// are the first to die, so among equally unmeasured relays the standard ports
+// deserve the front of the list.
+//
+// UDP is deliberately last rather than first: this core's openvpn outbound can
+// only dial TCP (openvpnTransportSupported), so a UDP relay cannot connect at
+// all. It stays in the list — a future core may carry it — but it must never
+// outrank something that can actually be dialled.
+func vpnGatePortTier(n vpnGateNode) int {
+	if n.transport() != "tcp" {
+		switch n.Port {
+		case 53, 443, 1194:
+			return 3
+		}
+		return 4
+	}
+	switch n.Port {
+	case 443:
+		return 0
+	case 80, 8080, 995:
+		// Standard-looking alternate ports (web / mail). Still far more likely
+		// to pass a port-based filter than a random five-digit port.
+		return 1
+	}
+	return 2
+}
+
 // sortVPNGateNodesByLatency is the picker's order: the residential block before
 // the datacenter fleet, then this client's own measured throughput (fast,
-// untested, slow), then measured latency, then the API's own ping/score for
-// anything the probe could not reach.
+// untested, slow), then port survivability, then measured latency, then the
+// API's own ping/score for anything the probe could not reach.
 func sortVPNGateNodesByLatency(nodes []vpnGateNode) {
 	sort.SliceStable(nodes, func(i, j int) bool {
 		a, b := nodes[i], nodes[j]
@@ -1646,6 +1894,9 @@ func sortVPNGateNodesByLatency(nodes []vpnGateNode) {
 		}
 		if at != 1 && a.MeasuredBps != b.MeasuredBps {
 			return a.MeasuredBps > b.MeasuredBps
+		}
+		if pa, pb := vpnGatePortTier(a), vpnGatePortTier(b); pa != pb {
+			return pa < pb
 		}
 		if am && a.LatencyMS != b.LatencyMS {
 			return a.LatencyMS < b.LatencyMS
@@ -1778,10 +2029,72 @@ func fetchVPNGateViaSubscription(ctx context.Context, proxies []ProxySpec, activ
 		if len(nodes) == 0 {
 			return fmt.Errorf("VPN Gate 返回的列表为空")
 		}
-		_, _ = enrichVPNGateClasses(ctx, vpnGateProxyClient(mixedPort, 15*time.Second), nodes)
+		// Enrichment is a nicety: it fills in the residential/datacenter class
+		// that the sort uses as a tie-break. It must not own the budget the
+		// transfer just spent — measured 1.1.61, the CSV is 1.28 MB and the
+		// batch lookups added several seconds after it, pushing the whole fetch
+		// past any window that also had to cover DNS. Cap it and move on; a
+		// node list without class labels still works.
+		enrichCtx, cancelEnrich := context.WithTimeout(ctx, vpnGateEnrichTimeout)
+		_, _ = enrichVPNGateClasses(enrichCtx, vpnGateProxyClient(mixedPort, vpnGateEnrichTimeout), nodes)
+		cancelEnrich()
 		sortVPNGateNodesByLatency(nodes)
 		out = nodes
 		return nil
 	})
 	return out, err
+}
+
+// fetchVPNGateViaSubscriptionRace tries every front at once and returns the
+// first list that arrives.
+//
+// Serial is what 1.1.61 shipped, and it was measured at 29-30s: the active node
+// (a 69 KB/s relay) spent the whole 12s window resolving and then timed out, so
+// the next front only started after that. Waiting 30s for a node list reads as
+// "刷新节点没有反应", which is exactly what was reported.
+//
+// Racing costs three throwaway cores for a few seconds — they share one config
+// shape, pick their own free ports and clean up after themselves — and the user
+// sees the list as soon as the fastest front answers. The losers are cancelled
+// the moment a winner is picked, so a dead node cannot keep a core alive.
+func fetchVPNGateViaSubscriptionRace(ctx context.Context, proxies []ProxySpec, fronts []string) ([]vpnGateNode, string, error) {
+	if len(fronts) > vpnGateSubFronts {
+		fronts = fronts[:vpnGateSubFronts]
+	}
+	type outcome struct {
+		nodes []vpnGateNode
+		front string
+		err   error
+	}
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Buffered for every front: the losers must be able to finish writing after
+	// the winner returned, or they would block forever on an unread channel.
+	ch := make(chan outcome, len(fronts))
+	for _, f := range fronts {
+		f := f
+		go func() {
+			nodes, err := fetchVPNGateViaSubscription(raceCtx, proxies, f)
+			ch <- outcome{nodes, f, err}
+		}()
+	}
+	var lastErr error
+	for range fronts {
+		select {
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		case o := <-ch:
+			if o.err == nil && len(o.nodes) > 0 {
+				cancel()
+				return o.nodes, "订阅节点 " + o.front, nil
+			}
+			if o.err != nil {
+				lastErr = o.err
+			}
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("没有可用的订阅节点")
+	}
+	return nil, "", lastErr
 }

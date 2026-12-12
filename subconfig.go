@@ -43,19 +43,26 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 	//
 	// Overseas resolvers only here. The node hostname is resolved through the
 	// same list by proxy-server-nameserver, so both paths stay consistent.
+	//
+	// The catch, measured on 1.1.51: assigning opts.dns here makes
+	// domesticDNSList() believe the user configured a resolver list, so it stops
+	// supplying the built-in mainland pair, `haveCN` goes false, and the whole
+	// `nameserver-policy: "geosite:cn"` line disappears from the rendered config.
+	// Mainland names then resolve through the exit-pinned DoH, which is both slow
+	// and — with GEOIP,CN,DIRECT deciding the route afterwards — leaves every
+	// mainland site dialling an address chosen by a resolver on the other side of
+	// the tunnel. That is the "分流正常 but 大陆站点 6%" report.
+	//
+	// Keep the foreign default in a separate field so the split still has its
+	// domestic half, and so the connect log reports what was actually rendered.
 	if opts.dns == "" {
-		opts.dns = "8.8.8.8, 1.1.1.1"
+		opts.dnsForeignDefault = "8.8.8.8, 1.1.1.1"
+		opts.dns = opts.dnsForeignDefault
 	}
 
 	base := ""
-	for _, p := range opts.customProxies {
-		if p.Name == opts.activeProxy {
-			base = p.Name
-			break
-		}
-	}
-	if base == "" {
-		base = opts.customProxies[0].Name
+	if p, ok := activeSubscriptionProxy(opts); ok {
+		base = p.Name
 	}
 
 	var b strings.Builder
@@ -63,6 +70,7 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 	fmt.Fprintf(&b, "mixed-port: %d\n", opts.mixedPort)
 	if opts.psiphonMode {
 		fmt.Fprintf(&b, "socks-port: %d\n", underlaySocksPort(opts.mixedPort))
+		b.WriteString("find-process-mode: always\n")
 	}
 	writeLanBlock(&b, opts)
 	fmt.Fprintf(&b, "mode: %s\n", mihomoMode(opts))
@@ -74,7 +82,7 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 	b.WriteString("tcp-concurrent: true\nunified-delay: true\n")
 	// Same resolver/TUN guarantees as the WARP session: without these, TUN
 	// capture had no device and DNS-leak protection did nothing in this mode.
-	writeDNSAndTun(&b, opts)
+	writeDNSAndTun(&b, opts, dnsEgressGroup(opts))
 
 	b.WriteString("proxies:\n")
 	writeProxySpecs(&b, opts.customProxies)
@@ -86,7 +94,7 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 		if perr != nil {
 			return nil, fmt.Errorf("订阅模式的 OpenVPN 出口配置无效: %w", perr)
 		}
-		exit := append(mihomoOpenVPNProxy(profile, nestedMTU(opts.mtu)),
+		exit := append(mihomoOpenVPNProxy(profile, nestedOpenVPNMTU(opts.mtu)),
 			kv{"dialer-proxy", quoted(base)})
 		writeYAML(&b, exit, "  ", "- ")
 		egress = mihomoOpenVPNName
@@ -107,7 +115,9 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 	if opts.psiphonMode {
 		// Psiphon's own dials must go out through the subscription base, not
 		// back through Psiphon (loop guard), exactly like mode A does.
-		fmt.Fprintf(&b, "  - IN-TYPE,SOCKS,%s\n", subBaseGroup)
+		// Match the dedicated underlay port rather than IN-TYPE,SOCKS so
+		// user SOCKS connections on mixed-port still go through split rules.
+		fmt.Fprintf(&b, "  - IN-PORT,%d,%s\n", underlaySocksPort(opts.mixedPort), subBaseGroup)
 		fmt.Fprintf(&b, "  - PROCESS-NAME,psiphon.exe,%s\n", subBaseGroup)
 	}
 	for _, r := range routeRules(opts, subExitGroup) {
@@ -287,7 +297,7 @@ func subscriptionCarrierConfig(proxies []ProxySpec, active string, mixedPort, ap
 	// 不承载任何用户查询。
 	b.WriteString("dns:\n  enable: true\n  ipv6: false\n  use-hosts: false\n")
 	b.WriteString("  respect-rules: true\n")
-	b.WriteString("  nameserver:\n    - 1.1.1.1\n    - 8.8.8.8\n")
+	fmt.Fprintf(&b, "  nameserver:\n    - https://1.1.1.1/dns-query#%s\n    - https://8.8.8.8/dns-query#%s\n", name, name)
 	// proxy-server-nameserver resolves the NODE hostname, and a CDN front domain
 	// is routed by SNI: the domestic resolvers hand back a Fastly edge that
 	// completes the TCP handshake and then fails TLS for this hostname, so the
