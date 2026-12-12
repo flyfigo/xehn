@@ -763,17 +763,14 @@ class WarpVpnService : VpnService() {
             //    tun 地址必须用 **198.18.0.1/30**（与订阅模式同一套）：
             //    mihomo 的 tun 入站写死 inet4-address 198.18.0.1/30（见
             //    subout/config.go），用 172.16.0.2 会被 gVisor 静默丢弃。
-            val fd = establishTun(s, false, proto, forMihomo = true)
-            if (fd < 0) {
-                EngineBridge.note("[vpn] 系统 VPN 建立失败（未授权或被系统拒绝），已中止连接")
-                e.setVPNState(false)
-                EngineBridge.refresh(e)
-                stopForegroundCompat()
-                stopSelf()
-                return
-            }
-            e.setTunFD(fd.toLong())
-            e.setVPNState(true)
+            //
+            //    **不提前建 tun**（0.2.121）：与赛风同款教训——提前 establish
+            //    会让 WARP 前置的 UDP 在系统 VPN 建立窗口里被丢，真机
+            //    2026-12-12 OpenVPN 模式 60s 三次握手全超时、同期直连与
+            //    赛风（先上游后建 tun）都能握上。改成引擎建好 WARP 前置后
+            //    经 openvpnNativeTunProvider 回调建 tun。
+            e.setTunFD(0)
+            e.setVPNState(false)
             e.setTimeout(s.timeoutSec.toLong())
             // **SOCKS 监听地址在这里是出口的前置**：引擎会在它上面开一个本地
             // SOCKS5，mihomo 的 socks5 出站（warp-bridge）指向它，所有节点与出口
@@ -782,10 +779,10 @@ class WarpVpnService : VpnService() {
             // 用回环 + 端口 0（内核选空闲端口）：这个监听只给 warp-bridge 用，
             // 不该暴露给用户；用户要的「本地代理/局域网共享」另有一条路。
             e.setSocksListen(OPENVPN_WARP_BRIDGE_LISTEN)
-            EngineBridge.installTunProvider(this, null)
+            EngineBridge.installTunProvider(this, openvpnNativeTunProvider)
             EngineBridge.note(
-                "[vpn] WARP 模式 + OpenVPN：mihomo 原生出站接管 tun（fd=$fd，" +
-                    "地址 $OPENVPN_WARP_TUN_V4/30），前置 SOCKS 在 $OPENVPN_WARP_BRIDGE_LISTEN"
+                "[vpn] WARP 模式 + OpenVPN：先建 WARP 前置，就绪后再建 tun" +
+                    "（地址 $OPENVPN_WARP_TUN_V4/30），前置 SOCKS 在 $OPENVPN_WARP_BRIDGE_LISTEN"
             )
             EngineBridge.refresh(e)
         } else if (openvpn) {
@@ -1911,6 +1908,43 @@ class WarpVpnService : VpnService() {
         }
     }
 
+    /**
+     * WARP + OpenVPN 原生出口的建 tun 回调：引擎建好 WARP 前置后才调用。
+     * 参数忽略，tun 用 mihomo 固定地址 198.18.0.1/30（establishTun forMihomo）。
+     */
+    private val openvpnNativeTunProvider = object : com.xiaohe.engine.TunProvider {
+        override fun establishTun(
+            address: String,
+            prefixLen: Long,
+            routesCSV: String,
+            dnsCSV: String,
+            mtu: Long,
+        ): Long {
+            if (!allowTunEstablish) {
+                EngineBridge.note("[vpn] 本轮连接已取消，拒绝再建系统 VPN（避免图标/fd 残留）")
+                return -1L
+            }
+            return try {
+                val s = SettingsStore.load(this@WarpVpnService)
+                val fd = establishTun(s, psiphon = false, proto = s.proto, forMihomo = true)
+                if (fd > 0) {
+                    EngineBridge.peek()?.let { e ->
+                        runCatching {
+                            e.setTunFD(fd.toLong())
+                            e.setVPNState(true)
+                        }
+                        EngineBridge.refresh(e)
+                    }
+                    EngineBridge.note("[vpn] OpenVPN 系统 VPN 已启用（tun fd=$fd）")
+                }
+                fd.toLong()
+            } catch (t: Throwable) {
+                EngineBridge.note("[vpn] OpenVPN 建 tun 异常：${t.javaClass.simpleName}: ${t.message}")
+                -1L
+            }
+        }
+    }
+
     private val openvpnTunProvider = object : com.xiaohe.engine.TunProvider {
         override fun establishTun(
             address: String,
@@ -2021,8 +2055,15 @@ class WarpVpnService : VpnService() {
         // MASQUE 走 v6 传输时 tun MTU 是 1160，旧代码在 s.ipv6=true 下只给一组
         // 候选（带 v6）→ 每次都抛 Cannot set address 且没有任何回退，
         // 正是 docs/pitfalls.md 第 33 节那串「masque 反复 establish 异常」。
-        val v6OK = mtu >= IPV6_MIN_MTU
-        if (!v6OK && s.ipv6) {
+        // 赛风出口不抓 IPv6（0.2.121）：赛风隧道对 v6 包黑洞，双栈应用
+        // （YouTube/X）优先走 AAAA 就表现为「连上了却打不开」（真机
+        // 2026-12-12，出口 JP 正常、流量在走，YouTube/X 仍打不开）。
+        // 不配 v6 地址/路由后应用回落 IPv4 经赛风出口。
+        val v6OK = mtu >= IPV6_MIN_MTU && !psiphon
+        if (psiphon && s.ipv6) {
+            EngineBridge.note("[vpn] 赛风出口：不抓 IPv6 路由（防双栈应用 AAAA 黑洞），流量走 IPv4")
+        }
+        if (!v6OK && s.ipv6 && !psiphon) {
             EngineBridge.note(
                 "[vpn] tun MTU=$mtu < $IPV6_MIN_MTU：本轮不配 v6 地址" +
                     "（内核不允许，硬加会被系统拒绝整次 establish）"

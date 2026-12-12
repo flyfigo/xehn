@@ -323,8 +323,12 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 	// 预算（真机 0.2.115：外层拨号 + 预扫描 + 16 次握手超时刚好耗尽 60s 预算，
 	// 只试了 28 个候选里的 16 个）。内层直接按候选顺序试，预算全留给握手。
 	var pick endpointPick
-	if outer == nil && o.MinSpeedBps > 0 && tunFD > 0 && o.Endpoint == "" && len(o.Ports) > 0 && len(cands) > 0 {
-		budget := 15 * time.Second
+	// 有历史验证过的端点（PreferList）时跳过择优扫描：扫描每候选握手
+	// 超时 2s、最多 6 个，真机上能吃掉 15-20s 还全超时（2026-12-12
+	// 全局模式日志），主循环还没开始用户就取消了。历史端点排在候选
+	// 最前，主循环直接试它们更快。
+	if outer == nil && o.MinSpeedBps > 0 && tunFD > 0 && o.Endpoint == "" && len(o.Ports) > 0 && len(cands) > 0 && len(o.PreferList) == 0 {
+		budget := 8 * time.Second
 		if left := time.Until(deadline); left < budget {
 			budget = left
 		}
@@ -495,6 +499,7 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 			attempts++
 			endpoint := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 			if !tn.handshake(ctx, endpoint, o.HandshakeTimeout) {
+				o.report(fmt.Sprintf("%s 握手超时，换下一个", endpoint))
 				continue
 			}
 			o.report(fmt.Sprintf("%s 握手成功，验证出口…", endpoint))

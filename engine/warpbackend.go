@@ -509,9 +509,10 @@ func (b *warpBackend) connectOpenVPN(
 	// **原生出站不需要 TunProvider**（0.2.93）：它自己 newIPStack，不向系统要网卡。
 	// 老路径必须有 prepare 才能建 tun，所以这个检查只对老路径有意义。
 
-	// 原生路径：tun 已经由 Kotlin 建好（openvpnTunProvider 那一路），
-	// 我们直接把它交给 mihomo 的 tun 入站，出口用原生 openvpn 出站。
-	if tunFD > 0 && socksListen != "" {
+	// 原生路径：出口用 mihomo 原生 openvpn 出站。tun 可以已建好
+	// （tunFD>0），也可以晚建（tunFD<=0 + 建 tun 回调：先建 WARP
+	// 前置、就绪后再建 tun，避免上游 UDP 在系统 VPN 建立窗口被丢）。
+	if socksListen != "" && (tunFD > 0 || prepare != nil) {
 		return b.connectNativeOpenVPNWARPMode(ctx, req, report, tunFD, socksListen)
 	}
 	if prepare == nil {

@@ -154,6 +154,10 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 	// wwarp 的内层是 1280-80=1200，其它协议是 1280。写死 1220 时，1280 前置下
 	// 每个满包 1289 字节必分片，1200 前置下更是直接越界。
 	frontMTU := warp.FrontMTUFor(req.Proto, req.MTU)
+	// tun 可以晚建（tunFD<=0）：先建 WARP 前置、就绪后再经回调建 tun。
+	// 提前建 tun 时上游 UDP 在系统 VPN 建立窗口里被丢（赛风路径同款
+	// 真机教训，见 WarpVpnService psiphon 分支注释；2026-12-12
+	// OpenVPN 模式 60s 三次握手全超时、同期直连/赛风能握上）。
 	_, cands, err := b.connectNativeWARPOpenVPN(ctx, tunFD, "", bridgeListen, frontMTU, report)
 	if err != nil {
 		return Result{}, err
@@ -183,7 +187,7 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 		// 不会直接盲用同网段未测慢节点。
 		MinSpeedBps:   400_000,
 		SpeedTries:    2,
-		Budget:        60 * time.Second,
+		Budget:        90 * time.Second,
 		SocksListen:   bridgeListen,
 		SocksRequired: true,
 		SocksInternal: true,
@@ -232,6 +236,23 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 		activeSess = baseSess
 	}
 
+	// WARP 前置就绪后才建系统 tun（tunFD<=0 时经回调向 Kotlin 要）。
+	if tunFD <= 0 {
+		b.mu.Lock()
+		provider := b.openvpnTun
+		b.mu.Unlock()
+		if provider == nil {
+			baseSess.Close()
+			return Result{}, fmt.Errorf("WARP + OpenVPN 原生出口需要系统 tun，但没有装建 tun 回调")
+		}
+		fd, perr := provider(warp.OpenVPNTun{Address: "198.18.0.1", PrefixLen: 30, MTU: 1280})
+		if perr != nil || fd <= 0 {
+			baseSess.Close()
+			return Result{}, fmt.Errorf("建系统 tun 失败: %v", perr)
+		}
+		tunFD = fd
+		report(fmt.Sprintf("WARP 前置就绪后建系统 tun（fd=%d），mihomo 原生出站接管", tunFD))
+	}
 	// 系统 tun 使用 mihomo 固定的 198.18.0.1/30，同步告知 HostStackProbeInTunnel，
 	// 否则它会按 172.16.0.2 比对误判「本进程不在隧道内」。
 	warp.SetOpenVPNLocalAddr("198.18.0.1")
@@ -287,11 +308,8 @@ func (b *warpBackend) connectNativeWARPOpenVPN(
 	ctx context.Context, tunFD int, iface, bridgeAddr string, frontMTU int,
 	report func(string),
 ) (*nativeWARPOpenVPNReady, *nativeEgressCandidates, error) {
-	if tunFD <= 0 {
-		// WARP 模式下 Kotlin 侧已经建了 tun（openvpnTunProvider 那一路），
-		// 拿不到 fd 就没有 tun 入站，原生出站收不到任何流量。
-		return nil, nil, fmt.Errorf("WARP + OpenVPN 原生出口需要系统 tun fd，但这次没有拿到")
-	}
+	// tunFD<=0 表示 tun 晚建：这里只组装出口候选，不碰 fd；
+	// 真正的 fd 在 WARP 前置就绪后经建 tun 回调拿到（见调用方）。
 	b.mu.Lock()
 	ids := append([]string(nil), b.openvpnIDs...)
 	b.mu.Unlock()
