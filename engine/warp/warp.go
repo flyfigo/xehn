@@ -225,6 +225,14 @@ func BuildWARPBaseParams(proto, endpoint string, mtu int) (WARPBaseParams, bool)
 	if err != nil || run.isMASQUE() {
 		return WARPBaseParams{}, false
 	}
+	// 内核配置 general ipv6=false，mihomo 解析器 DisableIPv6=true，
+	// wireguard 出站拨 IPv6 字面量端点直接报 "ip version error"
+	// （2026-12-12 真机日志：WARP+OpenVPN 出口 32s 起不来）。
+	// 端点是 IPv6 时不移交内核，回落本地 warp-bridge SOCKS 桥，
+	// netstack 会话本身走 IPv6 没问题。
+	if strings.HasPrefix(endpoint, "[") {
+		return WARPBaseParams{}, false
+	}
 	if mtu < mtuMin || mtu > mtuMax {
 		mtu = tunnelMTU
 	}

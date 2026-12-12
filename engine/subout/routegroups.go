@@ -200,14 +200,21 @@ func upperAll(items []string) []string {
 
 // renderRouteGroups 把分组渲染成 mihomo proxy-groups + 规则行。
 // candidates 是可选出口（订阅节点，或出口+备选）；mainGroup 是既有主组名
-// （「其他」组没单独策略时 MATCH 落到它）。返回要追加的组、要插入的规则、
-// MATCH 的落点、被丢弃的规则说明。
+// （「其他」组没单独策略时 MATCH 落到它）。
+//
+// 规则分两桶返回：earlyRules（直连/拦截组）与 proxyRules（代理组）。
+// 原因（0.2.119 真机回归）：出口不支持 UDP 时靠 NETWORK,UDP,REJECT 让
+// QUIC 快速回落 TCP；分组规则若排在这条守卫之前，YouTube/X 的 QUIC
+// UDP 会先命中流媒体组、被塞给不支持 UDP 的节点黑洞掉，App 不回落
+// 就表现为「打不开」。所以守卫必须插在两桶之间：直连/拦截规则在守卫
+// 前（国内 UDP 直连不受影响），代理组规则在守卫后。代价是直连/拦截
+// 组对代理组的优先级不再完全按组序——两者域名几乎不重叠，可接受。
 func renderRouteGroups(o Options, candidates []string, mainGroup string) (
-	groups []map[string]any, rules []string, matchDest string, dropped []string,
+	groups []map[string]any, earlyRules []string, proxyRules []string, matchDest string, dropped []string,
 ) {
 	matchDest = mainGroup
 	if len(o.RouteGroups) == 0 {
-		return nil, nil, matchDest, nil
+		return nil, nil, nil, matchDest, nil
 	}
 	meta := buildNodeMeta(o.Proxies)
 
@@ -248,31 +255,35 @@ func renderRouteGroups(o Options, candidates []string, mainGroup string) (
 			continue // 其他组没有自己的规则，MATCH 兜底
 		}
 		dest := groupDest(g, candidates, meta, otherDest, uniqueName, &groups, &dropped)
+		bucket := &proxyRules
+		if dest == "DIRECT" || dest == "REJECT" {
+			bucket = &earlyRules
+		}
 		for _, r := range g.Rules {
 			line, ok := renderGroupRule(r, dest)
 			if !ok {
 				dropped = append(dropped, fmt.Sprintf("组「%s」规则 %s,%s 无法渲染（需要 geodata 或格式不对），已跳过", g.Name, r.Type, r.Target))
 				continue
 			}
-			rules = append(rules, line)
+			*bucket = append(*bucket, line)
 		}
 		if g.Kind == "direct" {
 			// 直连组默认带上中国域名/IP 直连（与 bypass-cn 策略同口径），
 			// 这样全局策略下直连组也成立，不依赖 RulePolicy。
-			rules = append(rules, "DOMAIN-SUFFIX,cn,DIRECT")
+			earlyRules = append(earlyRules, "DOMAIN-SUFFIX,cn,DIRECT")
 			for _, d := range o.CNDomains {
 				if d = strings.ToLower(strings.TrimSpace(d)); d != "" && d != "cn" {
-					rules = append(rules, "DOMAIN-SUFFIX,"+d+",DIRECT")
+					earlyRules = append(earlyRules, "DOMAIN-SUFFIX,"+d+",DIRECT")
 				}
 			}
 			for _, c := range o.CNCIDRs {
 				if p, err := netip.ParsePrefix(strings.TrimSpace(c)); err == nil && p.Addr().Is4() {
-					rules = append(rules, "IP-CIDR,"+p.Masked().String()+",DIRECT,no-resolve")
+					earlyRules = append(earlyRules, "IP-CIDR,"+p.Masked().String()+",DIRECT,no-resolve")
 				}
 			}
 		}
 	}
-	return groups, rules, matchDest, dropped
+	return groups, earlyRules, proxyRules, matchDest, dropped
 }
 
 // groupDest 算一个组的流量落点，必要时渲染它的 proxy-group。
@@ -314,7 +325,7 @@ func groupDest(
 			"type":      "url-test",
 			"proxies":   scoped,
 			"url":       g.mainTestSite(),
-			"interval":  300,
+			"interval":  600,
 			"tolerance": 50,
 			"lazy":      true,
 		})
@@ -324,7 +335,7 @@ func groupDest(
 			"type":     "fallback",
 			"proxies":  scoped,
 			"url":      g.mainTestSite(),
-			"interval": 300,
+			"interval": 600,
 			"lazy":     true,
 		})
 	default: // fixed

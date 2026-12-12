@@ -498,7 +498,7 @@ func BuildConfig(o Options) (string, error) {
 	})
 	// 路由分组（Bowel 式）：每组一个 proxy-group + 一批规则，组按顺序匹配。
 	// 候选出口与主组相同（订阅节点，或出口+备选）。
-	rgGroups, rgRules, matchDest, rgDropped := renderRouteGroups(o, groupMembers(names, egressName, egressAlts), group)
+	rgGroups, rgEarlyRules, rgProxyRules, matchDest, rgDropped := renderRouteGroups(o, groupMembers(names, egressName, egressAlts), group)
 	groups = append(groups, rgGroups...)
 	if len(rgDropped) > 0 && o.OnDroppedRules != nil {
 		o.OnDroppedRules(rgDropped)
@@ -540,7 +540,7 @@ func BuildConfig(o Options) (string, error) {
 		// 最快的那几个排前面就等于「默认用最快的」；而且只有 select 支持通过
 		// controller API 手动切换，测速要逐个试节点，别的组型切不了。
 		"proxy-groups": groups,
-		"rules":        buildClashRules(o, group, rgRules, matchDest),
+		"rules":        buildClashRules(o, group, rgEarlyRules, rgProxyRules, matchDest),
 	}
 	// 控制器：测速要切 select 组（PUT /proxies/{组}），只有 select 支持。
 	if o.APIPort > 0 {
@@ -774,13 +774,13 @@ func portOf(addr string) int {
 	return p
 }
 
-func buildClashRules(o Options, group string, groupRules []string, matchDest string) []string {
+func buildClashRules(o Options, group string, earlyGroupRules []string, proxyGroupRules []string, matchDest string) []string {
 	policy := strings.ToLower(strings.TrimSpace(o.RulePolicy))
 	// 测速用临时内核且没传规则时保持单条 MATCH，最轻量。
 	if matchDest == "" {
 		matchDest = group
 	}
-	if o.TUNFD <= 0 && o.UnderlaySocksPort <= 0 && policy == "" && strings.TrimSpace(o.RuleText) == "" && len(groupRules) == 0 {
+	if o.TUNFD <= 0 && o.UnderlaySocksPort <= 0 && policy == "" && strings.TrimSpace(o.RuleText) == "" && len(earlyGroupRules) == 0 && len(proxyGroupRules) == 0 {
 		return []string{"MATCH," + matchDest}
 	}
 	var out []string
@@ -796,8 +796,13 @@ func buildClashRules(o Options, group string, groupRules []string, matchDest str
 			"IN-NAME,DEFAULT-SOCKS,"+underlayTarget,
 		)
 	}
-	// 1. 路由分组规则：组按顺序匹配，第一个命中的组拿走连接（Bowel 语义）。
-	out = append(out, groupRules...)
+	// 1. 路由分组规则：直连/拦截组在前，代理组在 UDP 守卫之后（见
+	// renderRouteGroups 的分桶说明，0.2.119 YouTube/X QUIC 黑洞回归）。
+	out = append(out, earlyGroupRules...)
+	if len(proxyGroupRules) > 0 && o.TUNFD > 0 && !outboundSupportsUDP(o) {
+		out = append(out, "NETWORK,UDP,REJECT")
+	}
+	out = append(out, proxyGroupRules...)
 	// 2. 用户自定义规则（旧扁平 ruleText），按编写顺序逐条匹配。
 	for _, raw := range strings.Split(o.RuleText, "\n") {
 		line := strings.TrimSpace(raw)
@@ -873,7 +878,7 @@ func buildClashRules(o Options, group string, groupRules []string, matchDest str
 				out = append(out, "IP-CIDR,"+p.Masked().String()+",DIRECT,no-resolve")
 			}
 		}
-		if o.TUNFD > 0 && !outboundSupportsUDP(o) {
+		if len(proxyGroupRules) == 0 && o.TUNFD > 0 && !outboundSupportsUDP(o) {
 			out = append(out, "NETWORK,UDP,REJECT")
 		}
 		out = append(out, "MATCH,"+matchDest)
@@ -886,7 +891,7 @@ func buildClashRules(o Options, group string, groupRules []string, matchDest str
 			"MATCH,DIRECT",
 		)
 	default:
-		if o.TUNFD > 0 && !outboundSupportsUDP(o) {
+		if len(proxyGroupRules) == 0 && o.TUNFD > 0 && !outboundSupportsUDP(o) {
 			out = append(out, "NETWORK,UDP,REJECT")
 		}
 		out = append(out, "MATCH,"+matchDest)

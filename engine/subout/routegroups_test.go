@@ -151,3 +151,39 @@ func TestNoRouteGroupsUnchanged(t *testing.T) {
 		t.Errorf("without groups no url-test group expected:\n%s", yamlText)
 	}
 }
+
+// 0.2.119 回归：分组规则排在 NETWORK,UDP,REJECT 之前时，YouTube/X 的
+// QUIC UDP 命中流媒体组被塞给不支持 UDP 的节点黑洞。守卫必须在代理组
+// 规则之前、直连规则之后。
+func TestUDPGuardBeforeProxyGroupRules(t *testing.T) {
+	yamlText, err := BuildConfig(Options{
+		TUNFD:      3, // 正式内核才会加 UDP 守卫
+		MixedPort:  17890,
+		DNSPort:    17891,
+		APIPort:    17892,
+		Proxies:    testProxies(), // ss 节点无 udp:true，出口不支持 UDP
+		Group:      "订阅出口",
+		RulePolicy: "bypass-cn",
+		RouteGroups: []RouteGroupSpec{
+			{ID: "g-stream", Name: "流媒体", Kind: "proxy", Strategy: "fastest",
+				Rules: []GroupRule{{Type: "domain-suffix", Target: "youtube.com"}}},
+			{ID: "g-direct", Name: "直连", Kind: "direct", Strategy: "direct"},
+			{ID: "g-other", Name: "其他", Kind: "other", Strategy: "fastest"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildConfig: %v", err)
+	}
+	guard := strings.Index(yamlText, "NETWORK,UDP,REJECT")
+	yt := strings.Index(yamlText, "DOMAIN-SUFFIX,youtube.com")
+	cn := strings.Index(yamlText, "DOMAIN-SUFFIX,cn,DIRECT")
+	if guard < 0 || yt < 0 || cn < 0 {
+		t.Fatalf("missing rule: guard=%d yt=%d cn=%d\n%s", guard, yt, cn, yamlText)
+	}
+	if !(cn < guard && guard < yt) {
+		t.Errorf("rule order wrong: cn=%d guard=%d yt=%d (want cn < guard < yt)", cn, guard, yt)
+	}
+	if strings.Count(yamlText, "NETWORK,UDP,REJECT") != 1 {
+		t.Errorf("UDP guard must appear exactly once:\n%s", yamlText)
+	}
+}

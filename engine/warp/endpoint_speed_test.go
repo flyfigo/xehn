@@ -64,6 +64,9 @@ func TestBuildWARPBaseParamsProtocols(t *testing.T) {
 	if _, ok := BuildWARPBaseParams("wwarp", "8.6.112.100:2408", 1280); ok {
 		t.Fatal("wwarp 不支持直接移交 mihomo 单层 wireguard 出站")
 	}
+	if _, ok := BuildWARPBaseParams("wg", "[2606:4700:d0::1]:2408", 1280); ok {
+		t.Fatal("IPv6 endpoint must not hand off to mihomo wireguard outbound (ip version error)")
+	}
 	if _, ok := BuildWARPBaseParams("awg", "", 1280); ok {
 		t.Fatal("空端点不应构造 WARPBaseParams")
 	}

@@ -176,7 +176,8 @@ fun builtinGroupRules(groupId: String): List<UserRule> {
             "huggingface.co", "replicate.com", "midjourney.com",
         )
         "g-stream" -> listOf(
-            "youtube.com", "youtu.be", "googlevideo.com", "netflix.com",
+            "youtube.com", "youtu.be", "googlevideo.com", "youtubei.googleapis.com",
+            "ytimg.com", "ggpht.com", "netflix.com",
             "nflxvideo.net", "spotify.com", "disneyplus.com", "hulu.com",
             "twitch.tv", "tiktok.com", "instagram.com", "facebook.com",
             "x.com", "twitter.com", "telegram.org",
