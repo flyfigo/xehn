@@ -648,77 +648,7 @@ func FetchVPNGate(ctx context.Context, o VPNGateFetchOptions) ([]VPNGateNode, er
 	o.report(fmt.Sprintf("节点去重合并：本次新抓 %d 个（主源 %d + 镜像 %d + Riseup %d），复用近 12h 缓存 %d 个，合计 %d 个（%d 个国家）",
 		liveUnique, len(primaryNodes), len(mirrorNodes), len(riseupNodes), cacheKept, len(nodes), countCountries(nodes)))
 
-	// 只对尚未有非启发式分类结论的节点做 IP 补证，避免历史缓存节点反复耗尽 ip-api / ipwho.is 额度。
-	needEnrich := make([]VPNGateNode, 0, len(nodes))
-	seenNeed := make(map[string]bool)
-	for i := range nodes {
-		if (nodes[i].Class == "" || nodes[i].Class == "unknown") && !seenNeed[nodes[i].IP] {
-			seenNeed[nodes[i].IP] = true
-			needEnrich = append(needEnrich, nodes[i])
-		}
-	}
-	if len(needEnrich) > 0 {
-		enrichCtx, enrichCancel := context.WithTimeout(ctx, 20*time.Second)
-		n, err := enrichWithIPAPI(enrichCtx, client, needEnrich)
-		enrichCancel()
-		if err != nil {
-			o.report(fmt.Sprintf("节点分类补证只完成 %d 个（%v）；其余继续第二源/启发式判定", n, err))
-		} else {
-			o.report(fmt.Sprintf("节点分类补证完成 %d 个 IP", n))
-		}
-
-		unknown := 0
-		for i := range needEnrich {
-			if needEnrich[i].Class == "unknown" || needEnrich[i].Class == "" {
-				unknown++
-			}
-		}
-		if unknown > 0 {
-			whoCtx, whoCancel := context.WithTimeout(ctx, 25*time.Second)
-			m := enrichWithIPWhois(whoCtx, client, needEnrich)
-			whoCancel()
-			if m > 0 {
-				o.report(fmt.Sprintf("第二数据源（ipwho.is）复核了 %d 个节点，交叉验证后仍有 %d 个无强证据", m, unknown))
-			} else {
-				o.report(fmt.Sprintf("第二数据源（ipwho.is）没有响应，%d 个节点将按 ASN 启发式二分", unknown))
-			}
-		}
-
-		byIP := make(map[string]VPNGateNode, len(needEnrich))
-		for _, en := range needEnrich {
-			byIP[en.IP] = en
-		}
-		for i := range nodes {
-			if en, ok := byIP[nodes[i].IP]; ok && en.Class != "" && en.Class != "unknown" {
-				nodes[i].Class = en.Class
-				nodes[i].ClassSource = en.ClassSource
-				nodes[i].Shared = en.Shared
-				if en.ISP != "" {
-					nodes[i].ISP = en.ISP
-				}
-				if en.AS != "" {
-					nodes[i].AS = en.AS
-				}
-			}
-		}
-	}
-
-	// 收尾：**不允许出现「未分类」**。两源都没给出强证据的，按云厂商 ASN /
-	// 机房关键词二分（家宽 ↔ 机房），界面上只有两类。
-	heur := 0
-	for i := range nodes {
-		if nodes[i].Class == "" || nodes[i].Class == "unknown" {
-			blob := strings.ToLower(nodes[i].ISP + " " + nodes[i].AS)
-			nodes[i].Class = heuristicClass(nodes[i].AS, blob)
-			nodes[i].ClassSource = "heur"
-			heur++
-		}
-	}
-	if heur > 0 {
-		o.report(fmt.Sprintf("按 ASN 启发式把 %d 个节点二分（家宽/机房），不留未分类", heur))
-	}
-
-	// 实测 TCP 延迟（只对 tcp 节点；udp 节点保留自报 ping）。
+	// 实测 TCP 延迟走与抓取同一条路（隧道 / SOCKS / 直连）。
 	var dialFn func(context.Context, string) (net.Conn, error)
 	switch {
 	case stack != nil:
@@ -738,18 +668,8 @@ func FetchVPNGate(ctx context.Context, o VPNGateFetchOptions) ([]VPNGateNode, er
 			}
 		}
 	}
-	probeLatency(ctx, dialFn, nodes, 16)
-	sort.SliceStable(nodes, func(i, j int) bool {
-		a, b := nodes[i], nodes[j]
-		// 有实测用实测；没有实测的排在后面，而不是拿自报 ping 冒充。
-		if (a.LatencyMS > 0) != (b.LatencyMS > 0) {
-			return a.LatencyMS > 0
-		}
-		if a.LatencyMS != b.LatencyMS {
-			return a.LatencyMS < b.LatencyMS
-		}
-		return a.SpeedBps > b.SpeedBps
-	})
+	// 分类补证 + 启发式二分 + 实测延迟 + 排序，与云端池快速通道共用。
+	finalizeVPNGateNodes(ctx, client, dialFn, nodes, o.report)
 	return nodes, nil
 }
 

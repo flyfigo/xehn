@@ -834,6 +834,8 @@ class WarpVpnService : VpnService() {
         // 导致订阅模式始终拿不到 rulePolicy / ruleText）。
         e.setPsiphonRegion(s.exitRegion)
         e.setRules(s.rulePolicy, effectiveEngineRuleText(s, s.ruleText))
+        // 路由分组（Bowel 式）同样在连接前下发，订阅/WARP+出口模式渲染进内核。
+        runCatching { e.setRouteGroups(com.xiaohe.vpn.ui.buildRouteGroupsPayload(s)) }
         // 出口国家回避（0.2.116）：只对 WARP 直连生效（引擎只在主 Dial 里传），
         // 关掉时传空串 = 不回避。订阅模式不走 WARP 直连，传了也没用。
         // 注意：Kotlin 侧调 setAvoidCountries 依赖新版 engine.aar（Go 侧

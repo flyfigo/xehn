@@ -66,6 +66,9 @@ type warpBackend struct {
 	rules      *warp.RuleSet
 	rulePolicy string
 	ruleText   string
+	// 路由分组（Bowel 式，见 subout/routegroups.go）。Kotlin 连接前下发，
+	// 订阅模式与 WARP+出口模式渲染进 mihomo 配置；空 = 不启用。
+	routeGroups []subout.RouteGroupSpec
 	// OpenVPN 出口（VPN Gate）的候选节点 ID 列表（按尝试顺序）。
 	// 空 = 未选择该出口。与 psiphonConfig 一样只在连接前由 Kotlin 下发。
 	//
@@ -320,6 +323,28 @@ func (b *warpBackend) RefreshVPNGateNodes(ctx context.Context, subMode bool, rep
 			Report:  report,
 		})
 	}
+	// 云端地址池快速通道（移植电脑版 1.1.59 的 pool 分支）：CI 每 20 分钟
+	// 聚合好的 nodes.json 经 CDN 镜像几秒可达，不必先建 WARP 隧道抓
+	// vpngate.net。订阅模式经订阅前置 SOCKS 抓，守「只能走订阅节点」；
+	// 普通模式直连镜像（App 已排除出 VPN）。失败/过期回落下面的老流程。
+	poolSocks := ""
+	if subMode {
+		poolSocks = underlaySocks
+	}
+	if poolNodes, perr := warp.RefreshVPNGateFromCloudPool(ctx, poolSocks, existingNodes, existingAt, excludeIDs, report); perr == nil {
+		c := &warp.VPNGateCache{FetchedAt: time.Now().UnixMilli(), Nodes: poolNodes}
+		if err := warp.SaveVPNGateCache(b.vpnGatePath(), c); err != nil {
+			return len(poolNodes), fmt.Errorf("节点已抓取（%d 个）但写缓存失败: %w", len(poolNodes), err)
+		}
+		b.mu.Lock()
+		b.vpnGate = c
+		b.mu.Unlock()
+		report(fmt.Sprintf("云端地址池刷新完成，共 %d 个节点", len(poolNodes)))
+		return len(poolNodes), nil
+	} else {
+		report(fmt.Sprintf("云端地址池没拿到（%v），走原来的抓取流程…", perr))
+	}
+
 	nodes, err := fetch()
 	if err != nil && subMode && carrierAPI > 0 {
 		// 前置节点死了就换一个再抓一次：临时内核的 select 组默认用第一个节点，
@@ -1760,6 +1785,25 @@ func (b *warpBackend) SetRules(policy, text string) int {
 	return skipped
 }
 
+// SetRouteGroups 接收 Kotlin 下发的路由分组 JSON。返回组数；解析失败
+// 返回 -1 且保留旧分组（坏 JSON 不能把正在用的分组清掉）。
+func (b *warpBackend) SetRouteGroups(raw string) int {
+	groups, err := subout.ParseRouteGroups(raw)
+	if err != nil {
+		return -1
+	}
+	b.mu.Lock()
+	b.routeGroups = groups
+	b.mu.Unlock()
+	return len(groups)
+}
+
+func (b *warpBackend) currentRouteGroups() []subout.RouteGroupSpec {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]subout.RouteGroupSpec(nil), b.routeGroups...)
+}
+
 func (b *warpBackend) rebuildRules(cidrs []string) {
 	b.mu.Lock()
 	policy := b.rulePolicy
@@ -2557,9 +2601,10 @@ func (b *warpBackend) StartSubMode(
 	rulePolicy := b.rulePolicy
 	ruleText := b.ruleText
 	b.mu.Unlock()
+	routeGroups := b.currentRouteGroups()
 	var cnCIDRs []string
 	var cnDomains []string
-	if strings.EqualFold(strings.TrimSpace(rulePolicy), string(warp.PolicyBypassCN)) {
+	if strings.EqualFold(strings.TrimSpace(rulePolicy), string(warp.PolicyBypassCN)) || len(routeGroups) > 0 {
 		cnCIDRs, _ = b.loadCNRoutes()
 		cnDomains = warp.BuiltinCNDomains()
 	}
@@ -2592,6 +2637,12 @@ func (b *warpBackend) StartSubMode(
 		CNCIDRs:           cnCIDRs,
 		CNDomains:         cnDomains,
 		UnderlaySocksPort: underlaySocksPort,
+		RouteGroups:       routeGroups,
+		OnDroppedRules: func(dropped []string) {
+			for _, d := range dropped {
+				report("[分组] " + d)
+			}
+		},
 	})
 	if err != nil {
 		return fail(err)
@@ -3422,6 +3473,80 @@ func delayText(ms int64) string {
 // 若已有内核在跑（连接中/已连接）就用它的 controller，否则起一个 TUNFD=0 的
 // 临时内核（绑物理网卡直连），跑完立即停掉。结果写回 rank 缓存（保留旧的
 // 下载速度，只更新延迟），并返回带 ok 标记的完整列表。
+// probeSubDenied 对候选订阅节点做 Denied 检测（Bowel AI 组语义）：
+// 临时内核里逐个切节点、经 mixed-port 请求 testURL，403 = 出口被
+// 服务商拒。只起临时内核，绝不切正在用的连接。候选上限 30 个
+// （逐个串行测，测太多用户等不起）。
+func (b *warpBackend) probeSubDenied(ctx context.Context, subSources, iface, testURL string, candidates []string, report func(string)) ([]subout.DeniedResult, error) {
+	if strings.TrimSpace(testURL) == "" {
+		testURL = "https://api.openai.com/v1/models"
+	}
+	if len(candidates) > 30 {
+		candidates = candidates[:30]
+	}
+	b.mu.Lock()
+	nodes := append([]map[string]any(nil), b.subPrepared...)
+	b.mu.Unlock()
+	if len(nodes) == 0 {
+		var err error
+		nodes, _, err = b.prepareSubNodes(ctx, subSources, true, report)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(candidates) == 0 {
+		candidates = subNames(nodes)
+		if len(candidates) > 30 {
+			candidates = candidates[:30]
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, errors.New("没有可检测的候选节点")
+	}
+	if strings.TrimSpace(iface) == "" {
+		return nil, errors.New("拿不到物理网卡名，无法直连检测")
+	}
+	subCacheMu.Lock()
+	defer subCacheMu.Unlock()
+	if subout.Running() {
+		return nil, errors.New("内核正在运行（已连接），Denied 检测请断开后做，避免切节点影响正在用的连接")
+	}
+	ports := pickLoopbackPorts(3)
+	if len(ports) < 3 {
+		return nil, errors.New("分配本地端口失败")
+	}
+	yamlText, err := subout.BuildConfig(subout.Options{
+		TUNFD:     0,
+		MTU:       1280,
+		MixedPort: ports[0],
+		DNSPort:   ports[1],
+		APIPort:   ports[2],
+		Interface: iface,
+		Proxies:   nodes,
+		Group:     "订阅出口",
+	})
+	if err != nil {
+		return nil, err
+	}
+	report(fmt.Sprintf("Denied 检测：起临时内核，逐个测 %d 个候选对 %s 的响应…", len(candidates), testURL))
+	if err := subout.Start(yamlText); err != nil {
+		return nil, fmt.Errorf("临时内核启动失败: %w", err)
+	}
+	defer subout.Stop()
+	if !waitController(ports[2], 5*time.Second) {
+		return nil, errors.New("临时内核控制器没起来")
+	}
+	results := subout.ProbeDenied(ctx, ports[2], ports[0], "订阅出口", candidates, testURL, 8*time.Second)
+	denied := 0
+	for _, r := range results {
+		if r.Denied {
+			denied++
+		}
+	}
+	report(fmt.Sprintf("Denied 检测完成：%d 个候选里 %d 个被拒（403）", len(results), denied))
+	return results, nil
+}
+
 func (b *warpBackend) testSubNodeDelays(
 	ctx context.Context, subSources, iface string, report func(string),
 ) ([]map[string]any, error) {

@@ -44,12 +44,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +65,9 @@ import androidx.compose.ui.unit.dp
 import com.xiaohe.vpn.AppSettings
 import com.xiaohe.vpn.EngineBridge
 import com.xiaohe.vpn.tr
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -99,39 +104,141 @@ data class UserRule(
     fun describe(): String = "${if (action == "proxy") "走代理" else "直连"} · ${type.label} $target"
 }
 
+/**
+ * 路由组（借鉴 Bowel 的 route groups）：按用途分组、每组独立出口策略。
+ * type: proxy | direct | block | other；strategy: fixed | fastest |
+ * fallback | same | direct。引擎渲染见 Go 侧 subout/routegroups.go。
+ */
 data class RouteGroup(
     val id: String,
     val name: String,
     val colorHex: Long?, // null = 墨色/无主题色
-    val type: String, // "proxy" | "direct" | "auto" | "other"
+    val type: String, // "proxy" | "direct" | "block" | "other"
     val status: String = "ok", // "ok" | "failed"
+    val strategy: String = "fastest", // fixed | fastest | fallback | same | direct
+    val fixedNode: String = "",
+    val order: List<String> = emptyList(), // fallback 顺序 / 候选优先序
+    val regions: List<String> = emptyList(), // 候选范围：国家代码
+    val sources: List<String> = emptyList(), // 候选范围：订阅来源名
+    val only: List<String> = emptyList(), // 只用这些节点
+    val exclude: List<String> = emptyList(), // 排除这些节点（含 Denied 结果）
+    val testSites: List<String> = emptyList(), // 第一个是主测速站
+    val exitLock: Boolean = false, // 出口锁定：没节点就断，不直连泄漏
+    val builtin: Boolean = false,
+    val disabledRules: List<String> = emptyList(), // 被用户关掉的内置规则 target
 ) {
     val failed: Boolean get() = status == "failed"
+    val strategyLabel: String
+        get() = when {
+            type == "direct" -> "直连"
+            type == "block" -> "拦截"
+            strategy == "fixed" -> "固定节点"
+            strategy == "fallback" -> "故障转移"
+            strategy == "same" -> "跟随其他"
+            strategy == "direct" -> "直连"
+            else -> "最快"
+        }
 }
 
 data class AppRule(val pkg: String, val action: String) // action = "proxy" | "direct"
 
+/** 内置六组（Bowel 同款顺序）：AI / 流媒体 / Dev / 直连 / 拦截 / 其他。 */
 fun defaultRouteGroups(): List<RouteGroup> = listOf(
-    RouteGroup("g-proxy", "代理", 0xFFDDFB4C, "proxy"),
-    RouteGroup("g-direct", "直连", 0xFF14B8A6, "direct"),
-    RouteGroup("g-other", "其他流量", null, "other"),
+    RouteGroup(
+        "g-ai", "AI", 0xFF8B5CF6, "proxy", strategy = "fastest", builtin = true,
+        testSites = listOf("https://api.openai.com/v1/models", "https://api.anthropic.com/v1/models"),
+        exitLock = true,
+    ),
+    RouteGroup(
+        "g-stream", "流媒体", 0xFFEC4899, "proxy", strategy = "fastest", builtin = true,
+        testSites = listOf("https://www.youtube.com/generate_204"),
+    ),
+    RouteGroup(
+        "g-dev", "Dev", 0xFF3B82F6, "proxy", strategy = "fastest", builtin = true,
+        testSites = listOf("https://github.com"),
+    ),
+    RouteGroup("g-direct", "直连", 0xFF14B8A6, "direct", strategy = "direct", builtin = true),
+    RouteGroup("g-block", "拦截", 0xFFEF4444, "block", strategy = "direct", builtin = true),
+    RouteGroup(
+        "g-other", "其他流量", null, "other", strategy = "fastest", builtin = true,
+        testSites = listOf("https://www.gstatic.com/generate_204"),
+    ),
 )
+
+/** 内置组自带的域名规则（domain-suffix）。用户删掉的记进 disabledRules。 */
+fun builtinGroupRules(groupId: String): List<UserRule> {
+    val domains = when (groupId) {
+        "g-ai" -> listOf(
+            "openai.com", "chatgpt.com", "anthropic.com", "claude.ai",
+            "gemini.google.com", "generativelanguage.googleapis.com",
+            "perplexity.ai", "x.ai", "grok.com", "deepseek.com",
+            "moonshot.cn", "kimi.com", "mistral.ai", "cohere.com",
+            "huggingface.co", "replicate.com", "midjourney.com",
+        )
+        "g-stream" -> listOf(
+            "youtube.com", "youtu.be", "googlevideo.com", "netflix.com",
+            "nflxvideo.net", "spotify.com", "disneyplus.com", "hulu.com",
+            "twitch.tv", "tiktok.com", "instagram.com", "facebook.com",
+            "x.com", "twitter.com", "telegram.org",
+        )
+        "g-dev" -> listOf(
+            "github.com", "githubusercontent.com", "npmjs.org", "npmjs.com",
+            "docker.com", "docker.io", "pypi.org", "pythonhosted.org",
+            "golang.org", "go.dev", "rust-lang.org", "crates.io",
+            "stackoverflow.com", "gitlab.com", "bitbucket.org",
+        )
+        else -> emptyList()
+    }
+    return domains.map { d ->
+        UserRule(id = "builtin-$groupId-$d", type = RuleType.DOMAIN_SUFFIX, target = d, action = "proxy", groupId = groupId, source = "builtin")
+    }
+}
+
+private fun jsonStringList(o: JSONObject, key: String): List<String> {
+    val arr = o.optJSONArray(key) ?: return emptyList()
+    return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { v -> v.isNotBlank() } }
+}
 
 fun parseRouteGroups(json: String): List<RouteGroup> {
     if (json.isBlank()) return defaultRouteGroups()
-    return runCatching {
+    val parsed = runCatching {
         val arr = JSONArray(json)
         (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val rawType = o.optString("type").ifBlank { "proxy" }
             RouteGroup(
                 id = o.optString("id").ifBlank { return@mapNotNull null },
                 name = o.optString("name").ifBlank { "未命名" },
                 colorHex = o.optLong("color", -1L).takeIf { it >= 0 },
-                type = o.optString("type").ifBlank { "proxy" },
+                // 旧版 "auto" = 代理组 + 最快策略
+                type = if (rawType == "auto") "proxy" else rawType,
                 status = o.optString("status").ifBlank { "ok" },
+                strategy = o.optString("strategy").ifBlank { if (rawType == "direct") "direct" else "fastest" },
+                fixedNode = o.optString("fixedNode"),
+                order = jsonStringList(o, "order"),
+                regions = jsonStringList(o, "regions"),
+                sources = jsonStringList(o, "sources"),
+                only = jsonStringList(o, "only"),
+                exclude = jsonStringList(o, "exclude"),
+                testSites = jsonStringList(o, "testSites"),
+                exitLock = o.optBoolean("exitLock", false),
+                builtin = o.optBoolean("builtin", false),
+                disabledRules = jsonStringList(o, "disabledRules"),
             )
-        }.ifEmpty { defaultRouteGroups() }
-    }.getOrDefault(defaultRouteGroups())
+        }
+    }.getOrDefault(emptyList())
+    if (parsed.isEmpty()) return defaultRouteGroups()
+    // 旧版默认三组（g-proxy/g-direct/g-other 且无内置标记）→ 升级成内置六组，
+    // 用户自建组保留，插在直连组之前。规则的 groupId 迁移在
+    // SettingsStore.load 里一次性完成（g-proxy → g-other）。
+    val isOldDefault = parsed.none { it.builtin } && parsed.any { it.id == "g-proxy" }
+    if (isOldDefault) {
+        val custom = parsed.filter { it.id !in setOf("g-proxy", "g-direct", "g-other") }
+        val defaults = defaultRouteGroups()
+        val directIdx = defaults.indexOfFirst { it.id == "g-direct" }
+        return defaults.take(directIdx) + custom + defaults.drop(directIdx)
+    }
+    return parsed
 }
 
 fun encodeRouteGroups(groups: List<RouteGroup>): String {
@@ -143,6 +250,67 @@ fun encodeRouteGroups(groups: List<RouteGroup>): String {
             if (g.colorHex != null) put("color", g.colorHex)
             put("type", g.type)
             put("status", g.status)
+            put("strategy", g.strategy)
+            if (g.fixedNode.isNotBlank()) put("fixedNode", g.fixedNode)
+            fun putList(key: String, v: List<String>) {
+                if (v.isNotEmpty()) put(key, JSONArray(v))
+            }
+            putList("order", g.order)
+            putList("regions", g.regions)
+            putList("sources", g.sources)
+            putList("only", g.only)
+            putList("exclude", g.exclude)
+            putList("testSites", g.testSites)
+            putList("disabledRules", g.disabledRules)
+            if (g.exitLock) put("exitLock", true)
+            if (g.builtin) put("builtin", true)
+        })
+    }
+    return arr.toString()
+}
+
+/**
+ * 下发给引擎的分组 JSON（Go 侧 subout.RouteGroupSpec）。
+ * 规则 = 内置规则（减去用户关掉的）+ 用户规则；旧 groupId 在这里兜底映射。
+ */
+fun buildRouteGroupsPayload(settings: AppSettings): String {
+    val groups = parseRouteGroups(settings.routeGroupsJson)
+    val userRules = parseUserRules(settings.userRulesJson)
+    fun effectiveGroupId(rule: UserRule): String = when (rule.groupId) {
+        "g-proxy" -> "g-other"
+        else -> rule.groupId
+    }
+    val arr = JSONArray()
+    groups.forEach { g ->
+        val rules = JSONArray()
+        builtinGroupRules(g.id)
+            .filter { it.target !in g.disabledRules }
+            .forEach { r -> rules.put(JSONObject().put("type", r.type.id).put("target", r.target)) }
+        userRules.filter { effectiveGroupId(it) == g.id && it.source != "builtin" }
+            .forEach { r ->
+                val t = when (r.type) {
+                    RuleType.AUTO -> "domain-suffix"
+                    else -> r.type.id
+                }
+                rules.put(JSONObject().put("type", t).put("target", r.target))
+            }
+        arr.put(JSONObject().apply {
+            put("id", g.id)
+            put("name", g.name)
+            put("kind", g.type)
+            put("strategy", g.strategy)
+            if (g.fixedNode.isNotBlank()) put("fixedNode", g.fixedNode)
+            fun putList(key: String, v: List<String>) {
+                if (v.isNotEmpty()) put(key, JSONArray(v))
+            }
+            putList("order", g.order)
+            putList("regions", g.regions)
+            putList("sources", g.sources)
+            putList("only", g.only)
+            putList("exclude", g.exclude)
+            putList("testSites", g.testSites)
+            if (g.exitLock) put("exitLock", true)
+            put("rules", rules)
         })
     }
     return arr.toString()
@@ -761,27 +929,49 @@ fun RouteGroupsScreen(
 
     androidx.activity.compose.BackHandler(enabled = detailId != null) { detailId = null }
 
+    fun saveGroups(next: List<RouteGroup>) {
+        onChange(settings.copy(routeGroupsJson = encodeRouteGroups(next)))
+        EngineBridge.syncRouteGroups(ctx)
+    }
+
     val detail = groups.firstOrNull { it.id == detailId }
     if (detail != null) {
         RouteGroupDetailScreen(
             group = detail,
-            rules = userRules.filter { it.groupId == detail.id },
+            rules = builtinGroupRules(detail.id).filter { it.target !in detail.disabledRules } +
+                userRules.filter { it.groupId == detail.id },
             ruleText = settings.ruleText,
+            onUpdateGroup = { updated ->
+                saveGroups(groups.map { if (it.id == updated.id) updated else it })
+            },
+            onAddRule = { target ->
+                val rule = UserRule(
+                    id = "r${System.currentTimeMillis()}",
+                    type = RuleType.DOMAIN_SUFFIX,
+                    target = target,
+                    action = if (detail.type == "direct") "direct" else "proxy",
+                    groupId = detail.id,
+                )
+                onChange(settings.copy(userRulesJson = encodeUserRules(userRules + rule)))
+                EngineBridge.syncRouteGroups(ctx)
+            },
             onDeleteRule = { rule ->
-                val next = userRules.filterNot { it.id == rule.id }
-                var nextText = settings.ruleText
-                nextText = nextText.lines().filterNot { it.trim() == userRuleToTextLine(rule) }.joinToString("\n")
-                onChange(settings.copy(userRulesJson = encodeUserRules(next), ruleText = nextText))
-                EngineBridge.syncRules(ctx, settings.rulePolicy, nextText)
+                if (rule.source == "builtin") {
+                    saveGroups(groups.map {
+                        if (it.id == detail.id) it.copy(disabledRules = it.disabledRules + rule.target) else it
+                    })
+                } else {
+                    val next = userRules.filterNot { it.id == rule.id }
+                    var nextText = settings.ruleText
+                    nextText = nextText.lines().filterNot { it.trim() == userRuleToTextLine(rule) }.joinToString("\n")
+                    onChange(settings.copy(userRulesJson = encodeUserRules(next), ruleText = nextText))
+                    EngineBridge.syncRules(ctx, settings.rulePolicy, nextText)
+                }
             },
             onDeleteGroup = { deleteTarget = detail; detailId = null },
             onBack = { detailId = null },
         )
         return
-    }
-
-    fun saveGroups(next: List<RouteGroup>) {
-        onChange(settings.copy(routeGroupsJson = encodeRouteGroups(next)))
     }
 
     Column(
@@ -800,7 +990,8 @@ fun RouteGroupsScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             itemsIndexed(groups, key = { _, g -> g.id }) { idx, group ->
-                val count = userRules.count { it.groupId == group.id }
+                val count = userRules.count { it.groupId == group.id } +
+                    builtinGroupRules(group.id).count { it.target !in group.disabledRules }
                 GroupedCard {
                     Row(
                         modifier = Modifier.fillMaxWidth().heightIn(min = AppSizes.RowMin)
@@ -822,7 +1013,7 @@ fun RouteGroupsScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                "${group.type} · ${if (group.failed) "故障" else "正常"} · $count 条规则",
+                                "${group.strategyLabel}${if (group.exitLock) " · 出口锁定" else ""} · $count 条规则",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -995,7 +1186,7 @@ private fun NewRouteGroupDialog(onDismiss: () -> Unit, onConfirm: (String, Long?
                     }
                 }
                 SlidingSegmentedControl(
-                    options = listOf("proxy" to "代理", "direct" to "直连", "auto" to "自动"),
+                    options = listOf("proxy" to "代理", "direct" to "直连", "block" to "拦截"),
                     selected = type,
                     onSelect = { type = it },
                 )
@@ -1013,18 +1204,35 @@ private fun NewRouteGroupDialog(onDismiss: () -> Unit, onConfirm: (String, Long?
     )
 }
 
-/** 路由组详情页：策略卡 + 该组服务与规则 + “测试一个地址”。 */
+/** 路由组详情页：出口策略 + 候选范围 + 测速站 + Denied 检测 + 规则 + 测试器。 */
 @Composable
 private fun RouteGroupDetailScreen(
     group: RouteGroup,
     rules: List<UserRule>,
     ruleText: String,
+    onUpdateGroup: (RouteGroup) -> Unit,
+    onAddRule: (String) -> Unit,
     onDeleteRule: (UserRule) -> Unit,
     onDeleteGroup: () -> Unit,
     onBack: () -> Unit,
 ) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var testAddr by remember { mutableStateOf("") }
     var testResult by remember { mutableStateOf<String?>(null) }
+    var newRule by remember { mutableStateOf("") }
+    var newSite by remember { mutableStateOf("") }
+    var deniedBusy by remember { mutableStateOf(false) }
+    var deniedResult by remember { mutableStateOf<String?>(null) }
+    var nodePickerOpen by remember { mutableStateOf(false) }
+    // 订阅节点名（固定节点选择 / Denied 候选）。没拉过订阅时为空。
+    val nodeNames = remember(group.id) {
+        runCatching {
+            val arr = JSONArray(EngineBridge.subNodeList(ctx))
+            (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.optString("name")?.takeIf { n -> n.isNotBlank() } }
+        }.getOrDefault(emptyList())
+    }
+    val isProxy = group.type == "proxy" || group.type == "other"
     Column(
         modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
             .statusBarsPadding().navigationBarsPadding(),
@@ -1034,7 +1242,7 @@ private fun RouteGroupDetailScreen(
             backLabel = "返回",
             onBack = onBack,
             actions = {
-                if (group.type != "other") {
+                if (group.type != "other" && !group.builtin) {
                     androidx.compose.material3.IconButton(onClick = onDeleteGroup, modifier = Modifier.size(44.dp)) {
                         Icon(Icons.Filled.Delete, "删除路由组", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
                     }
@@ -1045,37 +1253,233 @@ private fun RouteGroupDetailScreen(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            GroupHeader("策略")
+            GroupHeader("出口策略")
             GroupedCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RouteSwatch(color = group.colorHex?.let { Color(it) } ?: bowelPalette().faint, failed = group.failed)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(group.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RouteSwatch(color = group.colorHex?.let { Color(it) } ?: bowelPalette().faint, failed = group.failed)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(group.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "${group.strategyLabel} · ${rules.size} 条规则${if (group.builtin) " · 内置组" else ""}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    if (isProxy) {
+                        SlidingSegmentedControl(
+                            options = listOf(
+                                "fastest" to "最快",
+                                "fixed" to "固定",
+                                "fallback" to "故障转移",
+                                "same" to "跟随其他",
+                                "direct" to "直连",
+                            ),
+                            selected = group.strategy,
+                            onSelect = { onUpdateGroup(group.copy(strategy = it)) },
+                        )
                         Text(
-                            "类型 ${group.type} · ${if (group.failed) "故障" else "正常"} · ${rules.size} 条规则",
+                            when (group.strategy) {
+                                "fixed" -> "只走选定的节点，死了就断，不偷偷换。"
+                                "fallback" -> "按候选顺序用第一个能通的（测速站探活）。"
+                                "same" -> "跟「其他流量」走同一个出口。"
+                                "direct" -> "这组流量不走代理，直接出网。"
+                                else -> "按本组主测速站延迟自动选最快的节点。"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (group.strategy == "fixed") {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("固定节点", style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        group.fixedNode.ifBlank { "未选（连接时用候选第一个）" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                MiniButton34(text = "选择", onClick = { nodePickerOpen = true })
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("出口锁定", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "没有可用节点时断开，绝不直连泄漏",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = group.exitLock,
+                                onCheckedChange = { onUpdateGroup(group.copy(exitLock = it)) },
+                            )
+                        }
+                    } else {
+                        Text(
+                            if (group.type == "direct") "这组流量直连（中国域名/IP 默认在本组）。" else "命中这组的连接直接拒绝。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
             }
-            GroupHeader("服务与规则")
-            if (rules.isEmpty() && ruleText.isBlank()) {
+            if (isProxy && group.strategy != "direct" && group.strategy != "same") {
+                GroupHeader("候选范围（地区）")
                 GroupedCard {
-                    Text("暂无规则", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(16.dp))
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            if (group.regions.isEmpty()) "不限地区，全部节点参与" else "只用这些地区的节点：${group.regions.joinToString("、")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        val common = listOf("JP" to "日本", "HK" to "香港", "TW" to "台湾", "SG" to "新加坡", "KR" to "韩国", "US" to "美国", "GB" to "英国", "DE" to "德国")
+                        common.chunked(4).forEach { row ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                row.forEach { (cc, label) ->
+                                    val selected = cc in group.regions
+                                    Box(
+                                        modifier = Modifier.weight(1f)
+                                            .background(
+                                                if (selected) MaterialTheme.colorScheme.primary else bowelPalette().card,
+                                                RoundedCornerShape(10.dp),
+                                            )
+                                            .clickable {
+                                                val next = if (selected) group.regions - cc else group.regions + cc
+                                                onUpdateGroup(group.copy(regions = next))
+                                            }
+                                            .padding(vertical = 10.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            label,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (group.exclude.isNotEmpty()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "已排除 ${group.exclude.size} 个节点（含 Denied 检测结果）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                MiniButton34(text = "清除排除", onClick = { onUpdateGroup(group.copy(exclude = emptyList())) })
+                            }
+                        }
+                    }
                 }
-            } else {
+                GroupHeader("测速站")
                 GroupedCard {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val sites = group.testSites.ifEmpty { listOf("https://www.gstatic.com/generate_204") }
+                        sites.forEachIndexed { idx, site ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(site, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (idx == 0) {
+                                        Text("主测速站（选节点按它测）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                if (group.testSites.isNotEmpty()) {
+                                    androidx.compose.material3.IconButton(
+                                        onClick = { onUpdateGroup(group.copy(testSites = group.testSites - site)) },
+                                        modifier = Modifier.size(44.dp),
+                                    ) {
+                                        Icon(Icons.Filled.Delete, "删除测速站", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = newSite,
+                                onValueChange = { newSite = it },
+                                modifier = Modifier.weight(1f).height(AppSizes.InputH),
+                                singleLine = true,
+                                placeholder = { Text("https://…") },
+                                shape = RoundedCornerShape(AppSizes.InputR),
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            )
+                            MiniButton34(
+                                text = "添加",
+                                onClick = {
+                                    val v = newSite.trim()
+                                    if (v.startsWith("http")) {
+                                        onUpdateGroup(group.copy(testSites = group.testSites + v))
+                                        newSite = ""
+                                    }
+                                },
+                            )
+                        }
+                        PrimaryButton44(
+                            text = if (deniedBusy) "检测中…" else "检测 Denied（403 出口）",
+                            onClick = {
+                                if (deniedBusy) return@PrimaryButton44
+                                deniedBusy = true
+                                deniedResult = null
+                                val url = sites.first()
+                                scope.launch {
+                                    val r = withContext(Dispatchers.IO) {
+                                        EngineBridge.probeSubDenied(ctx, url, nodeNames.take(30))
+                                    }
+                                    deniedBusy = false
+                                    val o = runCatching { JSONObject(r) }.getOrNull()
+                                    if (o == null || !o.optBoolean("ok")) {
+                                        deniedResult = "检测失败：${o?.optString("error") ?: "引擎无响应"}"
+                                    } else {
+                                        val results = o.optJSONArray("results")
+                                        val denied = mutableListOf<String>()
+                                        var total = 0
+                                        if (results != null) {
+                                            for (i in 0 until results.length()) {
+                                                val item = results.optJSONObject(i) ?: continue
+                                                total++
+                                                if (item.optBoolean("denied")) denied += item.optString("name")
+                                            }
+                                        }
+                                        if (denied.isNotEmpty()) {
+                                            onUpdateGroup(group.copy(exclude = (group.exclude + denied).distinct()))
+                                        }
+                                        deniedResult = "测了 $total 个候选，${denied.size} 个被拒（403）" +
+                                            if (denied.isNotEmpty()) "，已加入本组排除名单，重连生效" else ""
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            "逐个节点请求主测速站，403 说明这个出口被服务商拒（如 AI 服务不支持该地区）。需断开连接后检测。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (deniedResult != null) {
+                            Text(deniedResult!!, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            }
+            GroupHeader("服务与规则")
+            GroupedCard {
+                Column {
+                    if (rules.isEmpty()) {
+                        Text("暂无规则", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(16.dp))
+                    }
                     rules.forEachIndexed { idx, rule ->
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            BowelChip(text = rule.type.label)
+                            BowelChip(text = if (rule.source == "builtin") "内置" else rule.type.label)
                             Spacer(Modifier.width(8.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(rule.target, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1086,6 +1490,34 @@ private fun RouteGroupDetailScreen(
                             }
                         }
                         if (idx < rules.lastIndex) RowDivider()
+                    }
+                    if (group.type != "other") {
+                        RowDivider()
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = newRule,
+                                onValueChange = { newRule = it },
+                                modifier = Modifier.weight(1f).height(AppSizes.InputH),
+                                singleLine = true,
+                                placeholder = { Text("域名后缀，如 example.com") },
+                                shape = RoundedCornerShape(AppSizes.InputR),
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            )
+                            MiniButton34(
+                                text = "添加",
+                                onClick = {
+                                    val v = newRule.trim().lowercase().removePrefix("*.")
+                                    if (v.contains(".")) {
+                                        onAddRule(v)
+                                        newRule = ""
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -1120,6 +1552,44 @@ private fun RouteGroupDetailScreen(
             }
             Spacer(Modifier.height(16.dp))
         }
+    }
+    if (nodePickerOpen) {
+        AlertDialog(
+            onDismissRequest = { nodePickerOpen = false },
+            title = { Text("选择固定节点") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (nodeNames.isEmpty()) {
+                        Text("还没有订阅节点列表，先去订阅页拉一次订阅。", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    nodeNames.forEach { name ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                onUpdateGroup(group.copy(fixedNode = name))
+                                nodePickerOpen = false
+                            }.padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            androidx.compose.material3.RadioButton(
+                                selected = group.fixedNode == name,
+                                onClick = {
+                                    onUpdateGroup(group.copy(fixedNode = name))
+                                    nodePickerOpen = false
+                                },
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { nodePickerOpen = false }) { Text("关闭") }
+            },
+        )
     }
 }
 

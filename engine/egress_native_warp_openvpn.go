@@ -397,6 +397,15 @@ func (b *warpBackend) startNativeWARPOpenVPNKernel(
 		Proxies: nil,
 		Group:   "订阅出口",
 		Egress:  spec,
+		// 路由分组在 WARP+出口模式同样生效：候选就是出口+备选中继，
+		// 直连/拦截组规则照常分流。旧扁平 ruleText 这条路以前不执行，
+		// 这里也不引入，只加分组这一层新功能。
+		RouteGroups: b.currentRouteGroups(),
+		OnDroppedRules: func(dropped []string) {
+			for _, d := range dropped {
+				report("[分组] " + d)
+			}
+		},
 	})
 	if berr != nil {
 		closeDup()

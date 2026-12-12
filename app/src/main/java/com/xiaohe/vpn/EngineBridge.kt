@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.xiaohe.vpn.ui.buildRouteGroupsPayload
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -110,6 +111,7 @@ object EngineBridge {
         // 已经建立的情况下仍有可用的解析器。
         val saved = SettingsStore.load(context)
         e.setRules(saved.rulePolicy, effectiveEngineRuleText(saved, saved.ruleText))
+        runCatching { e.setRouteGroups(buildRouteGroupsPayload(saved)) }
         readAsset(context, "psiphon/client.config")?.let { cfg ->
             val dns = saved.dnsList().joinToString(",")
             e.setPsiphonConfig(cfg, dns)
@@ -226,7 +228,31 @@ object EngineBridge {
         // 的 effectiveEngineRuleText）；调用方传的是刚保存的文本，设置里的
         // userRulesJson 也已是最新，两者一致。
         runCatching { engineOrCreate(context).setRules(policy, effectiveEngineRuleText(s, ruleText)) }
+        syncRouteGroups(context)
     }
+
+    /** 把路由分组（Bowel 式）下发给引擎，下次连接渲染进 mihomo 配置。 */
+    fun syncRouteGroups(context: Context) {
+        runCatching {
+            val s = SettingsStore.load(context)
+            engineOrCreate(context).setRouteGroups(buildRouteGroupsPayload(s))
+        }.onFailure { note("[ui] 路由分组下发失败：${it.message}") }
+    }
+
+    /**
+     * Denied 检测（Bowel AI 组语义）：逐个候选节点请求 testURL，
+     * 403 = 出口被服务商拒。BLOCKING，后台线程跑；已连接时引擎会拒绝。
+     * 返回 {"ok":true,"results":[{name,status,denied,delayMs,error}]}。
+     */
+    fun probeSubDenied(context: Context, testURL: String, names: List<String>): String = runCatching {
+        val s = SettingsStore.load(context)
+        engineOrCreate(context).probeSubDenied(
+            s.subSources,
+            activeInterfaceName(context),
+            testURL,
+            JSONArray(names).toString(),
+        )
+    }.getOrElse { """{"ok":false,"error":"${it.message}"}""" }
 
     /**
      * 应用一条刚改的规则，返回引擎实际断开的旧连接数。

@@ -257,6 +257,16 @@ object SettingsStore {
         if (!p.contains("ipv6Migrated")) {
             p.edit().putBoolean("ipv6Migrated", true).putBoolean("ipv6", true).apply()
         }
+        // 路由分组升级（0.2.119，借鉴 Bowel）：旧默认三组的 g-proxy 已并入
+        // 内置六组的「其他流量」，用户规则的 groupId 一次性改过去，免得规则
+        // 在界面上找不到组。分组本身的升级在 parseRouteGroups 里做。
+        if (!p.contains("routeGroupsV2Migrated")) {
+            val rulesJson = p.getString("userRulesJson", "") ?: ""
+            val migrated = rulesJson.replace("\"groupId\":\"g-proxy\"", "\"groupId\":\"g-other\"")
+                .replace("\"groupId\": \"g-proxy\"", "\"groupId\": \"g-other\"")
+            p.edit().putBoolean("routeGroupsV2Migrated", true)
+                .putString("userRulesJson", migrated).apply()
+        }
         return AppSettings(
             proto = p.getString("proto", d.proto) ?: d.proto,
             psiphon = p.getBoolean("psiphon", d.psiphon),

@@ -1060,6 +1060,47 @@ func (e *Engine) TestSubNodeDelays(subSources, iface string) string {
 	return string(b)
 }
 
+// SetRouteGroups 下发路由分组 JSON（Bowel 式分组，见 subout/routegroups.go）。
+// 空串/[] = 不启用分组。返回组数，-1 = JSON 坏了（保留旧分组）。
+func (e *Engine) SetRouteGroups(raw string) int {
+	wb := e.warpBackendOf()
+	if wb == nil {
+		return -1
+	}
+	n := wb.SetRouteGroups(raw)
+	if n < 0 {
+		e.sess.logf("[engine] 路由分组 JSON 无法解析，已保留旧分组")
+	}
+	return n
+}
+
+// ProbeSubDenied 对候选订阅节点做 Denied 检测（403 = 出口被 AI 服务商拒）。
+// namesJSON 是候选节点名 JSON 数组，空 = 取订阅前 30 个。BLOCKING。
+// 返回 {"ok":true,"results":[{name,status,denied,delayMs,error}]}。
+func (e *Engine) ProbeSubDenied(subSources, iface, testURL, namesJSON string) string {
+	wb := e.warpBackendOf()
+	if wb == nil {
+		return `{"ok":false,"error":"引擎未就绪"}`
+	}
+	var candidates []string
+	if strings.TrimSpace(namesJSON) != "" {
+		if err := json.Unmarshal([]byte(namesJSON), &candidates); err != nil {
+			return `{"ok":false,"error":"候选节点名单格式错误"}`
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
+	defer cancel()
+	subout.SetLogf(func(s string) { e.sess.logf("%s", s) })
+	res, err := wb.probeSubDenied(ctx, subSources, iface, testURL, candidates,
+		func(s string) { e.sess.logf("[subout] %s", s) })
+	if err != nil {
+		b, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+		return string(b)
+	}
+	b, _ := json.Marshal(map[string]any{"ok": true, "results": res})
+	return string(b)
+}
+
 // StopSubExit 关闭订阅出口。
 func (e *Engine) StopSubExit() {
 	// 先让正在跑的 StartSubExit 失效并取消：它在 gomobile 里是阻塞调用，

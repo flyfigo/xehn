@@ -81,6 +81,12 @@ type Options struct {
 	// UnderlaySocksPort > 0 时额外开一个只走订阅前置组的 socks-port（给赛风子进程用），
 	// 并通过 IN-PORT 规则把它的流量直接钉进订阅节点组，彻底与出口组/分流规则隔离。
 	UnderlaySocksPort int
+	// RouteGroups 是借鉴 Bowel 的路由分组（按用途分组、每组独立出口策略）。
+	// 空 = 不启用，行为与以前完全一致。见 routegroups.go。
+	RouteGroups []RouteGroupSpec
+	// OnDroppedRules 报告渲染时被丢弃的分组规则（需要 geodata 等），
+	// 绝不静默丢弃。nil 时忽略。
+	OnDroppedRules func([]string)
 }
 
 // bridgeName 是本地 SOCKS5 桥在配置里的名字。
@@ -490,6 +496,13 @@ func BuildConfig(o Options) (string, error) {
 		// 连接期「换一个中继再试」和运行期「出口挂了换一个」的入口。
 		"proxies": groupMembers(names, egressName, egressAlts),
 	})
+	// 路由分组（Bowel 式）：每组一个 proxy-group + 一批规则，组按顺序匹配。
+	// 候选出口与主组相同（订阅节点，或出口+备选）。
+	rgGroups, rgRules, matchDest, rgDropped := renderRouteGroups(o, groupMembers(names, egressName, egressAlts), group)
+	groups = append(groups, rgGroups...)
+	if len(rgDropped) > 0 && o.OnDroppedRules != nil {
+		o.OnDroppedRules(rgDropped)
+	}
 
 	// 日志级别：纯节点模式用 warning（节点多、连接多，info 会刷屏）；
 	// **有原生出口时用 info**。
@@ -527,7 +540,7 @@ func BuildConfig(o Options) (string, error) {
 		// 最快的那几个排前面就等于「默认用最快的」；而且只有 select 支持通过
 		// controller API 手动切换，测速要逐个试节点，别的组型切不了。
 		"proxy-groups": groups,
-		"rules":        buildClashRules(o, group),
+		"rules":        buildClashRules(o, group, rgRules, matchDest),
 	}
 	// 控制器：测速要切 select 组（PUT /proxies/{组}），只有 select 支持。
 	if o.APIPort > 0 {
@@ -761,11 +774,14 @@ func portOf(addr string) int {
 	return p
 }
 
-func buildClashRules(o Options, group string) []string {
+func buildClashRules(o Options, group string, groupRules []string, matchDest string) []string {
 	policy := strings.ToLower(strings.TrimSpace(o.RulePolicy))
 	// 测速用临时内核且没传规则时保持单条 MATCH，最轻量。
-	if o.TUNFD <= 0 && o.UnderlaySocksPort <= 0 && policy == "" && strings.TrimSpace(o.RuleText) == "" {
-		return []string{"MATCH," + group}
+	if matchDest == "" {
+		matchDest = group
+	}
+	if o.TUNFD <= 0 && o.UnderlaySocksPort <= 0 && policy == "" && strings.TrimSpace(o.RuleText) == "" && len(groupRules) == 0 {
+		return []string{"MATCH," + matchDest}
 	}
 	var out []string
 	// 0. 给本地下级引擎（赛风 SOCKS 池 / 节点测速）专用的 socks-port 必须先于任何自定义规则、
@@ -780,7 +796,9 @@ func buildClashRules(o Options, group string) []string {
 			"IN-NAME,DEFAULT-SOCKS,"+underlayTarget,
 		)
 	}
-	// 1. 用户自定义规则最优先，按编写顺序逐条匹配。
+	// 1. 路由分组规则：组按顺序匹配，第一个命中的组拿走连接（Bowel 语义）。
+	out = append(out, groupRules...)
+	// 2. 用户自定义规则（旧扁平 ruleText），按编写顺序逐条匹配。
 	for _, raw := range strings.Split(o.RuleText, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
@@ -834,7 +852,7 @@ func buildClashRules(o Options, group string) []string {
 			out = append(out, "DOMAIN-SUFFIX,"+d+","+dest)
 		}
 	}
-	// 2. 策略内置分流与兜底。
+	// 3. 策略内置分流与兜底。
 	switch policy {
 	case "bypass-cn":
 		out = append(out,
@@ -858,7 +876,7 @@ func buildClashRules(o Options, group string) []string {
 		if o.TUNFD > 0 && !outboundSupportsUDP(o) {
 			out = append(out, "NETWORK,UDP,REJECT")
 		}
-		out = append(out, "MATCH,"+group)
+		out = append(out, "MATCH,"+matchDest)
 	case "blacklist":
 		out = append(out,
 			"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
@@ -871,7 +889,7 @@ func buildClashRules(o Options, group string) []string {
 		if o.TUNFD > 0 && !outboundSupportsUDP(o) {
 			out = append(out, "NETWORK,UDP,REJECT")
 		}
-		out = append(out, "MATCH,"+group)
+		out = append(out, "MATCH,"+matchDest)
 	}
 	return out
 }
